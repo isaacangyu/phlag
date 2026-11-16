@@ -20,7 +20,7 @@ from sklearn.metrics import silhouette_score
 
 from . import hmm
 from . import utils
-from .caster import step_size_or_fraction, CasterPlotter
+from .caster import step_size_or_fraction, CasterPlotter, add_subdivision_xticks
 from .utils import PHLAG_SEGMENT_DEFAULTS, parse_phlag_param_segment
 
 PSI_EPS = 1e-9 # lowered from 1e-3, increased from 1e-9 since denominator is in thousands
@@ -106,11 +106,13 @@ def _cluster_mean_cov(pts, D, eps=1e-4):
 
 
 def get_title_locus(caster_scores, output_file):
-    from .utils import get_locus_description
+    from .utils import get_locus_description, all_null_title
+    if caster_scores and (title := all_null_title(caster_scores)):
+        return title
     if output_file:
         from .utils import get_out_relative_parts
         rel = get_out_relative_parts(pathlib.Path(output_file).resolve().parent.parts)
-        if rel is not None:
+        if rel:
             return "/".join(rel)
     return get_locus_description(caster_scores)
 
@@ -717,34 +719,6 @@ class Phlag:
             path_likelihoods.append(likelihoods)
         return paths, path_likelihoods
 
-    @staticmethod
-    def _predicted_alt_intervals(positions, predicted_labels):
-        """
-        Merges contiguous Alt-predicted windows into (start_bp, end_bp) spans
-        for CasterPlotter._shade_predicted_intervals. Window width isn't
-        stored on Phlag (only baked into caster_scores' own row spacing), so
-        it's recovered from the first step between sorted positions rather
-        than re-parsed from args/path.
-        """
-        positions = np.asarray(positions, dtype=float)
-        predicted_labels = np.asarray(predicted_labels)
-        if len(positions) == 0:
-            return []
-        step = float(positions[1] - positions[0]) if len(positions) > 1 else 1.0
-        intervals = []
-        run_start = run_end = None
-        for pos, label in zip(positions, predicted_labels):
-            if label == 1:
-                if run_start is None:
-                    run_start = pos
-                run_end = pos + step
-            elif run_start is not None:
-                intervals.append((run_start, run_end))
-                run_start = run_end = None
-        if run_start is not None:
-            intervals.append((run_start, run_end))
-        return intervals
-
     def compute_ground_truth(self):
         # Extract the required ground truth pattern from the input filename/path.
         # Format example: ...a1n5a2a3n8n1...
@@ -1087,6 +1061,10 @@ class Phlag:
         occ = self.state_occupancy()
         occ_null, occ_alt = (occ[1], occ[0]) if flipped_for_eval else (occ[0], occ[1])
         headers.append(f"State occupancy (posterior, windows): Null {occ_null:.1f}, Outlier {occ_alt:.1f}")
+        if paths:
+            v_hd, v_null = self.viterbi_point(paths[0])
+            headers.append(f"Viterbi HD: {format_report_value(v_hd)}")
+            headers.append(f"Viterbi Null fraction: {format_report_value(v_null)}")
         if getattr(self, "em_diverged_at", None) is not None:
             headers.append(f"EM diverged to NaN: True (outer iteration {self.em_diverged_at}/{self.n_iters}; reporting the last finite parameters)")
         if viterbi_fallback_used:
@@ -1116,6 +1094,8 @@ class Phlag:
                 f"Gradient clip activations: {self.clip_activation_count} "
                 f"(rate: {format_number(clip_rate)}, unsafe: {clip_unsafe})"
             )
+        if self.args.model_design == "gaussian" and "repulsion" in self.emission_parameterization:
+            headers.append(f"Repulsion eigenvalue floor: {self.sigma_min:.4g}")
         if self.args.model_design == "gaussian" and "repulsion" not in self.emission_parameterization:
             covs = np.asarray(self.params.emissions.covariances)
             end_floor = 0.0 if self.args.no_floor else self.cov_floor
@@ -1224,6 +1204,17 @@ class Phlag:
         for idx, l in enumerate(path_likelihoods):
             headers.append(f"Path {idx + 1} final joint log-likelihood: {format_number(l[-1])}")
 
+        if self.args.bootstrap is not None and paths:
+            outlier_path = np.asarray((1 - paths[0]) if flipped_for_eval else paths[0])
+            pvals = utils.bootstrap_substring_pvalues(Y_np, outlier_path, BOOTSTRAP_PROPORTIONS)
+            for f, pv in pvals.items():
+                headers.append(f"Bootstrap p (proportion {f:.2f}): {format_number(pv)}")
+            finite = {f: pv for f, pv in pvals.items() if np.isfinite(pv)}
+            if finite:
+                best = min(finite, key=finite.get)
+                headers.append(f"Bootstrap most significant: proportion {best:.2f}, p={format_number(finite[best])}, "
+                               f"significant at {self.args.bootstrap}: {finite[best] < self.args.bootstrap}")
+
         headers.append("--- Bookkeeping ---")
         headers.append(f"Confusion: TP={tp} FP={fp} FN={fn} TN={tn}")
 
@@ -1310,7 +1301,9 @@ class Phlag:
                     ax1.set_title(f"Genomic Profile: Top {len(paths)} Viterbi Paths", fontsize=14, fontweight="bold", pad=15)
                 
                 fig.tight_layout()
-                
+                for ax in ([ax1, ax_hist] if ax_hist is not None else [ax1]):
+                    add_subdivision_xticks(ax)
+
                 output_path = pathlib.Path(self.output_file)
                 plot_path = output_path.with_name("states.png")
                 plt.savefig(plot_path, dpi=300)
@@ -1318,32 +1311,6 @@ class Phlag:
                 print(f"Saved visual HMM states plot to: {plot_path}")
             except Exception as e:
                 print(f"Warning: Could not generate visual states plot: {e}")
-
-        # Overlay this run's own Viterbi predictions onto caster's scatter.png
-        # in yellow, the same axvspan style _shade_locus_pattern already uses
-        # for ground truth -- so overlap reads as blended red+yellow, a
-        # missed/false-positive region as pure red/yellow. Only when
-        # scatter.png already exists next to this run's own scores.tsv (it's
-        # only reliably produced in ad-hoc, non-`--bench` runs -- see
-        # caster.py's --plot default) and independent of this run's own
-        # --plot choice, since it doesn't touch this run's own report/pngs.
-        if not getattr(self.args, "bench", False) and not _IN_PARETO and paths:
-            scatter_path = pathlib.Path(self.args.caster_scores).parent / "scatter.png"
-            if scatter_path.exists():
-                try:
-                    primary_path = np.asarray((1 - paths[0]) if flipped_for_eval else paths[0])
-                    predicted_intervals = self._predicted_alt_intervals(sorted(self.pos_to_caster.keys()), primary_path)
-                    CasterPlotter(
-                        str(self.args.caster_scores),
-                        distribution=getattr(self.args, "model_design", "gaussian"),
-                        data_dir=str(pathlib.Path(self.args.output_file).parent) if self.args.output_file else None,
-                        locus_pattern=getattr(self.args, "locus_pattern", None),
-                        plot_dist=False, plot_correlation=False, plot_topology_pairs=False,
-                        plot_quartet_counts=False, plot_sums=False,
-                        predicted_intervals=predicted_intervals,
-                    )
-                except Exception as e:
-                    print(f"Warning: Could not overlay predictions onto scatter.png: {e}")
 
         if self.args.plot and "relerr" in self.args.plot:
             if not relerr_rows:
@@ -1433,6 +1400,8 @@ class Phlag:
         self.anchor_dims = ()
         self.anchor_value = 0.0
         self.cov_floor = hmm.COV_FLOOR_FIX if self.args.floor_fix else hmm.COV_FLOOR
+        self.sigma_min = (hmm.EIG_FLOOR_REL * float(np.mean(np.var(np.asarray(self.Y), axis=0)))
+                          if self.args.eig_floor else hmm.SIGMA_MIN)
         if self.null_np in utils.ANCHORED_NP:
             if self.args.model_design != "gaussian" or self.Y.shape[-1] != 3:
                 raise ValueError(f"--np {self.args.null_emission_parameterization} needs -d gaussian and all 3 topologies (no --topologies)")
@@ -1465,6 +1434,7 @@ class Phlag:
             anchor_value=self.anchor_value,
             cov_floor=self.cov_floor,
             no_floor=self.args.no_floor,
+            sigma_min=self.sigma_min,
         )
         if self.args.model_design == "gmm":
             self.hmm.emission_component.mixture_masks = self.mixture_masks
@@ -1547,7 +1517,7 @@ class Phlag:
         self.n_iters = self.args.n_iters
         self.increment_steps = self.args.increment_steps
         
-    def run(self):
+    def run(self, decode=True):
         tm_init = self.params.transitions.transition_matrix
         tm_init_str = ", ".join(f"[{', '.join(f'{x:.6f}' for x in row)}]" for row in tm_init.tolist())
         tqdm.write(f"Initial Transition matrix: {tm_init_str}")
@@ -1605,13 +1575,66 @@ class Phlag:
             "clip_activation_attempts": self.clip_activation_attempts,
             "em_diverged_at": self.em_diverged_at,
         }
-        self.compute_output()
+        if decode:
+            self.compute_output()
+
+    def pareto_em_point(self):
+        em_hd = float(self.hmm.em_divergence(self.params)) if getattr(self.args, "model_design", "gaussian") == "gaussian" else np.nan
+        occ = self.state_occupancy()
+        null_majority = self.args.null_majority
+        if null_majority is None:
+            null_majority = utils.null_majority_default(self.null_np)
+        null, alt = (occ[1], occ[0]) if null_majority and occ[1] > occ[0] else (occ[0], occ[1])
+        return em_hd, float(null / (null + alt))
+
+    def viterbi_path(self):
+        lls = np.stack([np.asarray(self.hmm.emission_component.distribution(self.params.emissions, k).log_prob(self.Y))
+                        for k in range(self.hmm.num_states)], axis=-1)
+        init = np.array(self.params.initial.probs)
+        paths, _ = self.get_n_best_viterbi_paths(init, np.array(self.params.transitions.transition_matrix), lls, 1)
+        if not paths:
+            paths, _ = self.get_n_best_viterbi_paths(init, self.initial_transition_matrix, lls, 1)
+        return np.asarray(paths[0]) if paths else None
+
+    def viterbi_transitions(self):
+        path = self.viterbi_path()
+        return int(np.sum(np.diff(path) != 0)) if path is not None else np.nan
+
+    def pareto_hmm_point(self):
+        em_hd = float(self.hmm.em_divergence(self.params)) if getattr(self.args, "model_design", "gaussian") == "gaussian" else np.nan
+        path = self.viterbi_path()
+        if path is None:
+            return em_hd, np.nan
+        null_majority = self.args.null_majority
+        if null_majority is None:
+            null_majority = utils.null_majority_default(self.null_np)
+        n_alt = int(np.sum(path == 1))
+        if null_majority and n_alt > len(path) - n_alt:
+            n_alt = len(path) - n_alt
+        return em_hd, float(1 - n_alt / len(path))
+
+    def viterbi_point(self, path=None):
+        path = self.viterbi_path() if path is None else np.asarray(path)
+        if path is None:
+            return np.nan, np.nan
+        Y = np.asarray(self.Y, dtype=float).reshape(len(path), -1)
+        a, b = Y[path == 0], Y[path == 1]
+        hd = (utils.gaussian_hellinger2_nd(a.mean(0), np.cov(a, rowvar=False).reshape(Y.shape[1], -1),
+                                           b.mean(0), np.cov(b, rowvar=False).reshape(Y.shape[1], -1))
+              if len(a) >= 2 and len(b) >= 2 else np.nan)
+        null_majority = self.args.null_majority
+        if null_majority is None:
+            null_majority = utils.null_majority_default(self.null_np)
+        n_alt = len(b)
+        if null_majority and n_alt > len(path) - n_alt:
+            n_alt = len(path) - n_alt
+        return hd, float(1 - n_alt / len(path))
 
     def state_occupancy(self):
         inference_args = self.hmm._inference_args(self.params, self.Y, None)
         return np.asarray(hmm.hmm_two_filter_smoother(*inference_args).smoothed_probs.sum(axis=0))
 
-    def load_fit(self, fit_path):
+    def load_fit(self, fit_path, decode=True):
         import pickle
         with open(fit_path, "rb") as f:
             self.fit_state = pickle.load(f)
@@ -1620,7 +1643,8 @@ class Phlag:
         self.clip_activation_count = self.fit_state["clip_activation_count"]
         self.clip_activation_attempts = self.fit_state["clip_activation_attempts"]
         self.em_diverged_at = self.fit_state.get("em_diverged_at")
-        self.compute_output()
+        if decode:
+            self.compute_output()
 
     def save_fit(self, fit_path):
         import pickle
@@ -1634,6 +1658,44 @@ class Phlag:
             f.write(self.output_str)
         print(f"Saved PHLAG output report to: {self.output_file}")
         self.save_fit(fit_path_for(self.output_file))
+        if not getattr(self.args, "bench", False) and not _IN_PARETO:
+            self.copy_caster_outputs()
+
+    def copy_caster_outputs(self):
+        import fnmatch
+        import shutil
+        from .caster import CasterPlotter
+        report_dir = self.output_file.parent
+        parts = report_dir.parts
+        size_idx = next((i for i in range(len(parts) - 1, -1, -1)
+                         if re.fullmatch(r'[cw]\d+[km]?_s\d+[km]?(_site)?(_z)?(_i)?(_n)?(_norm-eps)?', parts[i], re.IGNORECASE)), None)
+        if size_idx is None:
+            out_dir = report_dir
+        else:
+            end = size_idx + 1
+            while end < len(parts) and parts[end] in ("site", "ilr", "normalize", "norm-eps", "exp-minus", "all-null", "shuffle-null"):
+                end += 1
+            out_dir = pathlib.Path(*parts[:end])
+        src_dir = pathlib.Path(self.args.caster_scores).resolve().parent
+        if src_dir != out_dir.resolve() and out_dir.resolve() not in src_dir.parents:
+            for src in src_dir.iterdir():
+                dst = out_dir / src.name
+                if (src.is_file() and not any(fnmatch.fnmatch(src.name, g) for g in PHLAG_OUTPUT_GLOBS)
+                        and (not dst.exists() or src.stat().st_mtime > dst.stat().st_mtime)):
+                    shutil.copy2(src, dst)
+        if (out_dir / "scatter.png").exists():
+            return
+        try:
+            CasterPlotter(str(src_dir / "scores.tsv"), distribution=getattr(self.args, "model_design", "gaussian"),
+                          data_dir=str(out_dir), **self._scatter_patterns(src_dir))
+        except Exception as e:
+            print(f"Warning: Could not plot scatter.png into '{out_dir}': {e}")
+
+    def _scatter_patterns(self, src_dir):
+        locus_pattern = getattr(self.args, "locus_pattern", None)
+        if not locus_pattern and utils.ALL_NULL_SEGMENT in src_dir.parts:
+            return {"locus_pattern": False}
+        return {"locus_pattern": locus_pattern}
 
     def _store_scores_path(self):
         from .caster import parse_ws_from_path, recover_source_fasta, canonical_scores_path, signal_of_path
@@ -2282,6 +2344,9 @@ def int_or_abbrev(val_str):
         return int(float(val_str[:-1]) * 1000000)
     return int(val_str)
 
+BOOTSTRAP_PROPORTIONS = (0.02, 0.05, 0.10, 0.15, 0.20, 0.25)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="Phlag: Detecting genomic regions with unexplained phylogenetic heterogeneity using CASTER",
@@ -2342,7 +2407,7 @@ def build_parser():
              "correlations (em and states with --bench); relerr is "
              "opt-in, saving relerr.png -- fitted-vs-ground-truth relative error "
              "per topology/state/statistic, requires ground truth; "
-             "topologies_3d is opt-in too; pareto (opt-in, needs -b/multi-value flags) runs every config (every flag after -b toggled; --rho/--beta/--beta-prime toggle together, multi-values split), then saves pareto.png/pareto.tsv (fitted em_hd vs posterior Null occupancy, frontier maximizes both) in the reports' common directory and prints frontier metrics -- not part of bare --plot; em_iters_<N> saves em_iters_<N>.png, "
+             "topologies_3d is opt-in too; pareto (opt-in, needs -b/multi-value flags) runs every config (every flag after -b toggled; --rho/--beta/--beta-prime toggle together, multi-values split), then saves pareto.png/pareto.tsv (Viterbi-window HD vs Viterbi Null fraction, frontier maximizes both; --lam configs kept only with repulsion and vice versa) in the reports' common directory and prints frontier metrics -- not part of bare --plot; em_iters_<N> saves em_iters_<N>.png, "
              "ECDFs of the HMM-assigned split after every inner EM step of the "
              "first N outer iterations (one row per outer iteration; always reruns EM). "
              "Passing --plot with no choices explicitly requests all but em_iters).",
@@ -2392,10 +2457,38 @@ def build_parser():
     )
 
     parser.add_argument(
+        "--bootstrap",
+        dest="bootstrap",
+        nargs="?",
+        type=float,
+        const=0.05,
+        default=None,
+        help="Bootstrap p (report.tsv) per Outlier proportion 2/5/10/15/20/25%%: mean Hellinger between 100*n random contiguous "
+             "substrings' caster scores and the Viterbi Outlier's. Value = significance level (0.05).",
+    )
+
+    parser.add_argument(
         "--pareto",
         dest="pareto",
-        action="store_true",
-        help=f"Shorthand for '--plot pareto {' '.join(PARETO_PRESET)}' (appended to any -b already given).",
+        nargs="?",
+        const=True,
+        default=False,
+        choices=PARETO_MODES,
+        help=f"Bare: shorthand for '--plot pareto {' '.join(PARETO_PRESET)}' (appended to any -b already given; prior x repulsion crossed only at rho 0.9 beta 4 lam 1). "
+             "'em': fit EM for every preset config, score each fit (em_hd + 1 - |posterior null_frac - rho|), and "
+             "decode/report only the best one. 'transition': Pareto frontier of (em_hd, -|posterior null_frac - rho|), "
+             "Viterbi-decode each frontier config and report only the one with the fewest state transitions. 'hmm': like "
+             "'em' but null_frac is the Viterbi-predicted fraction. Non-bare reports go to -o if given, else "
+             "'<default dir>/pareto-<mode>/'.",
+    )
+    parser.add_argument(
+        "--add-pareto",
+        dest="add_pareto",
+        nargs=argparse.REMAINDER,
+        default=None,
+        help="Must be last: every token after it defines extra pareto configs (multi-values crossed) added to the "
+             "pareto run/png, e.g. '--add-pareto --rho 0.9 0.5 --lam 1e-8 1e-4 1' adds 6. --lam without --ap adds "
+             "'--ap repulsion'; --rho without --beta/--beta-prime adds '--beta 4'.",
     )
 
     hidden = argparse.SUPPRESS
@@ -2469,6 +2562,13 @@ def build_parser():
         dest="floor_fix",
         action=argparse.BooleanOptionalAction,
         help="Gaussian M-step covariance floor 1e-7 instead of 1e-5 (default: on).",
+    )
+    hmm_group.add_argument(
+        "--eig-floor",
+        dest="eig_floor",
+        action=argparse.BooleanOptionalAction,
+        help="Repulsion only: floor the repulsion M-step's covariance eigenvalues at 1e-3 x the mean "
+             "per-topology emission variance instead of an absolute 1e-2 (default: on).",
     )
     hmm_group.add_argument(
         "--no-floor",
@@ -2646,7 +2746,7 @@ def build_parser():
         default=None,
         help="Fix the transition matrix to ground truth (or explicit p0,p1) and freeze it during EM",
     )
-    parser.set_defaults(**{**PHLAG_SEGMENT_DEFAULTS, "floor_fix": True}, signal=None)
+    parser.set_defaults(**{**PHLAG_SEGMENT_DEFAULTS, "floor_fix": True, "eig_floor": True}, signal=None)
     return parser
 
 
@@ -2662,6 +2762,8 @@ def parse_arguments(argv=None):
         args.caster_scores = args.caster_scores[0] if args.caster_scores else None
     if args.pair and args.site:
         parser.error("--pair and --site are mutually exclusive")
+    if "repulsion" not in (args.null_emission_parameterization, args.alt_emission_parameterization):
+        args.eig_floor = False
     if args.ilr and args.zscale:
         parser.error("-i/--ilr and -z/--zscale are mutually exclusive")
     if args.norm_eps and not args.normalize:
@@ -2705,7 +2807,7 @@ def parse_arguments(argv=None):
                 scores_path = canonical
         recovered_tokens = [str(scores_path), "-d", parts[dist_idx]]
         actions = {a.dest: a for a in parser._actions if a.option_strings}
-        recovered = {"floor_fix": False}
+        recovered = {"floor_fix": False, "eig_floor": False}
         for seg in parts[dist_idx + 1:]:
             parsed = parse_phlag_param_segment(seg)
             if parsed is None:
@@ -2856,22 +2958,6 @@ def parse_arguments(argv=None):
         else:
             node_name = get_simulation_node_name(fasta_path) or fasta_path.stem
 
-        from .caster import parse_ws_from_path, variant_of_path
-
-        # The newest verified sibling picks the window config (its
-        # w<...>_s<...> segment); within that config, prefer caster's plain
-        # output over variants, since variant flags (--site/-z/--ilr/
-        # --normalize/--exp-minus) are caster's, not phlag's. Stable sort keeps
-        # newest-first within each group.
-        def is_variant(sfile):
-            ws = parse_ws_from_path(sfile)
-            return (ws is None or any(ws[3:])
-                    or bool({"site", "snr-max", "snr-avg", "signal-max", "signal-avg", "ilr", "normalize", "norm-eps", "exp-minus", "all-null", "shuffle-null"} & set(sfile.parts)))
-
-        def ws_config(sfile):
-            ws = parse_ws_from_path(sfile)
-            return ws[:3] if ws else None
-
         def matches_fasta(sfile):
             try:
                 src = recover_source_fasta(sfile)
@@ -2885,6 +2971,20 @@ def parse_arguments(argv=None):
         base_fasta = utils.shuffle_null_fasta(fasta_path, True)[0]
         fasta_names = {fasta_path.resolve()} | ({base_fasta.resolve()} if variant is not None and not variant["shuffle_null"] else set())
         candidates = resolve_model_scores(target_name=node_name, return_all=True)
+        return pick_scores(candidates, variant, matches_fasta)
+
+    def pick_scores(candidates, variant, accept):
+        from .caster import parse_ws_from_path, variant_of_path
+
+        def is_variant(sfile):
+            ws = parse_ws_from_path(sfile)
+            return (ws is None or any(ws[3:])
+                    or bool({"site", "snr-max", "snr-avg", "signal-max", "signal-avg", "ilr", "normalize", "norm-eps", "exp-minus", "all-null", "shuffle-null"} & set(sfile.parts)))
+
+        def ws_config(sfile):
+            ws = parse_ws_from_path(sfile)
+            return ws[:3] if ws else None
+
         if variant is not None:
             candidates = [c for c in candidates if variant_of_path(c) == variant]
         elif args.window_size is not None or args.step_size is not None:
@@ -2892,12 +2992,20 @@ def parse_arguments(argv=None):
         steps = args.step_size if isinstance(args.step_size, list) else [1.0 if args.step_size is None else args.step_size]
         wanted = {(w, s if isinstance(s, int) else max(1, round(s * w))) for w in (args.window_size or [DEFAULT_WINDOW_SIZE]) for s in steps}
         candidates = sorted(candidates, key=lambda c: tuple((parse_ws_from_path(c) or (None,) * 3)[1:3]) not in wanted)
-        newest = next((c for c in candidates if matches_fasta(c)), None)
+        newest = next((c for c in candidates if accept(c)), None)
         if newest is None:
             return None
         config = ws_config(newest)
         same_config = sorted((c for c in candidates if ws_config(c) == config), key=is_variant)
-        return next((c.resolve() for c in same_config if matches_fasta(c)), newest.resolve())
+        return next((c.resolve() for c in same_config if accept(c)), newest.resolve())
+
+    def resolve_spec_scores(spec, variant):
+        spec = pathlib.PurePath(spec)
+        candidates = [c for c in resolve_model_scores(target_name=str(spec), return_all=True)
+                      if c.name == "scores.tsv" and spec.name in c.parts]
+        if variant is not None:
+            variant = {**variant, "shuffle_null": True if variant["shuffle_null"] is None else variant["shuffle_null"]}
+        return pick_scores(candidates, variant, lambda c: True)
 
     if args.recent or args.caster_scores == pathlib.Path("-r") or args.caster_scores is None:
         recent_file = resolve_model_scores()
@@ -2920,6 +3028,11 @@ def parse_arguments(argv=None):
         if spec_fasta is not None:
             print(f"[phlag] Resolved locus spec '{args.caster_scores}' -> '{spec_fasta}'")
             args.caster_scores = spec_fasta
+        elif not pathlib.Path(args.caster_scores).exists() and len(spec_parts) in (3, 4):
+            spec_scores = resolve_spec_scores(args.caster_scores, variant or default_variant)
+            if spec_scores is not None:
+                print(f"[phlag] Locus spec '{args.caster_scores}' has no FASTA; using stored caster scores: {spec_scores}")
+                args.caster_scores = spec_scores
         resolved = resolve_input_file(args.caster_scores, default_subdirs=["scores", "msa", "store/scores", "store/phlag"], default_exts=[".tsv", ".txt"])
         if resolved.exists() and resolved.is_file() and resolved.suffix.lower() in (".fa", ".fasta", ".fna"):
             # A raw source FASTA (what caster.py itself takes) rather than
@@ -3044,7 +3157,8 @@ def _run_single(args):
 
     reuse_fit = args.correct_transition is None
     own_fit = fit_path_for(phlag.output_file)
-    if reuse_fit and args.skip_existing and phlag.output_file.exists() and fit_matches_args(own_fit, args):
+    collect = _PARETO_EM_FITS is not None
+    if not collect and reuse_fit and args.skip_existing and phlag.output_file.exists() and fit_matches_args(own_fit, args):
         args.plot = [p for p in args.plot if not phlag.output_file.with_name(f"{p}.png").exists()]
         if not args.plot:
             print(f"Found existing report '{phlag.output_file}' with matching fit -- skipping, no plots missing.")
@@ -3063,16 +3177,25 @@ def _run_single(args):
         if not fit_matches_args(out_fit, args):
             out_fit = None
     store_report = None if args.bench or not reuse_fit or out_fit else phlag.find_store_report()
-    if out_fit is not None:
+    if collect and reuse_fit and _PARETO_EM_REUSE is not None and fit_matches_args(_PARETO_EM_REUSE, args):
+        print(f"Found pareto fit '{_PARETO_EM_REUSE}' -- skipping EM.")
+        phlag.load_fit(_PARETO_EM_REUSE, decode=False)
+    elif _IN_PARETO and reuse_fit and not utils.em_iters_counts(args.plot) and fit_matches_args(own_fit, args):
+        print(f"Found pareto fit '{own_fit}' -- skipping EM.")
+        phlag.load_fit(own_fit)
+    elif out_fit is not None:
         print(f"Found fit '{out_fit}' -- skipping EM.")
-        phlag.load_fit(out_fit)
+        phlag.load_fit(out_fit, decode=not collect)
     elif store_report is not None and fit_path_for(store_report).exists() and not utils.em_iters_counts(args.plot):
         print(f"Found benchmarked fit for '{store_report}' -- skipping EM.")
-        phlag.load_fit(fit_path_for(store_report))
+        phlag.load_fit(fit_path_for(store_report), decode=not collect)
     else:
-        if store_report is not None:
+        if store_report is not None and not collect:
             print(f"Found benchmarked report '{store_report}' without a saved fit -- rerunning EM to backfill it.")
-        phlag.run()
+        phlag.run(decode=not collect)
+    if collect:
+        _PARETO_EM_FITS.append(phlag)
+        return None
     phlag.save_output()
     if store_report is not None:
         phlag.update_store_report(store_report)
@@ -3212,8 +3335,40 @@ def pinned_ws_args(scores_path):
     return ["-w", str(ws[1]), "-s", str(ws[2])] if ws else []
 
 
+def _last_args_path():
+    return utils.get_out_root().parent / ".phlag_last_args.json"
+
+
+def _split_positionals(argv):
+    try:
+        specs = build_parser().parse_args(split_pareto_flag(argv)[1]).caster_scores or []
+    except SystemExit:
+        return list(argv), []
+    spec_paths = {pathlib.Path(s) for s in specs}
+    flags = [t for t in argv if t not in ("-r", "--recent") and pathlib.Path(t) not in spec_paths]
+    return flags, [t for t in argv if pathlib.Path(t) in spec_paths]
+
+
+def with_last_args(argv):
+    import json
+    flags, positionals = _split_positionals(argv)
+    path = _last_args_path()
+    if any(t in ("-r", "--recent") for t in argv) and path.exists():
+        prev = json.loads(path.read_text())
+        argv = prev + flags + (positionals or ["-r"])
+        print(f"[phlag] -r: reusing last run's flags ({' '.join(prev)})", flush=True)
+        flags = prev + flags
+    try:
+        path.write_text(json.dumps(flags))
+    except OSError:
+        pass
+    return argv
+
+
 def main(argv=None):
-    print(f"[phlag] running phlag: {' '.join(sys.argv[1:] if argv is None else map(str, argv))}", flush=True)
+    if argv is None:
+        argv = with_last_args(sys.argv[1:])
+    print(f"[phlag] running phlag: {' '.join(map(str, argv))}", flush=True)
     run(argv)
 
 
@@ -3223,7 +3378,32 @@ def _flatten_reports(result):
     return [] if result is None else [pathlib.Path(result)]
 
 
-PARETO_PRESET = ["-b", "--rho", "0.9", "0.7", "0.5", "--beta", "2", "4", "--ap", "repulsion", "--lam", "0.5", "2"]
+PARETO_MODES = ("em", "transition", "hmm")
+PARETO_PRESET = ["-b", "--rho", "0.9", "0.7", "0.5", "--beta", "2", "4", "--ap", "repulsion",
+                 "--lam", "1e-4", "1e-3", "1e-2", "0.1", "1", "10"]
+PARETO_CROSS = {"--rho": "0.9", "--beta": "4", "--lam": "1"}
+
+
+def add_pareto_preset(argv):
+    return argv + (PARETO_PRESET[1:] if "-b" in argv else PARETO_PRESET)
+
+
+def keep_pareto_preset(label):
+    toks = label.split()
+    vals = {t: toks[i + 1] for i, t in enumerate(toks[:-1]) if t in PARETO_CROSS}
+    if not ("--lam" in vals and "--rho" in vals):
+        return True
+    return all(vals.get(f) == v for f, v in PARETO_CROSS.items())
+
+
+def split_pareto_flag(argv):
+    if "--pareto" not in argv:
+        return False, argv
+    i = argv.index("--pareto")
+    if "--pareto" in argv[i + 1:]:
+        sys.exit("[phlag] --pareto given more than once")
+    mode = argv[i + 1] if i + 1 < len(argv) and argv[i + 1] in PARETO_MODES else None
+    return mode or True, argv[:i] + argv[i + (2 if mode else 1):]
 
 
 def expand_pareto_flag(argv):
@@ -3232,14 +3412,14 @@ def expand_pareto_flag(argv):
         argv.insert(argv.index("--plot") + 1, "pareto")
     else:
         argv = argv + ["--plot", "pareto"]
-    return argv + (PARETO_PRESET[1:] if "-b" in argv else PARETO_PRESET)
+    return add_pareto_preset(argv)
 
 
 PARETO_METRICS = ("TPR", "FPR", "Precision", "F1", "Accuracy", "ROC-AUC")
 
 
 def read_pareto_point(report):
-    point = {"em_hd": np.nan, "null_frac": np.nan, "gt_hd": np.nan, "gt_null_frac": np.nan, **{m: np.nan for m in PARETO_METRICS}}
+    point = {"diverged": False, "em_hd": np.nan, "null_frac": np.nan, "viterbi_hd": np.nan, "viterbi_null_frac": np.nan, "gt_hd": np.nan, "gt_null_frac": np.nan, **{m: np.nan for m in PARETO_METRICS}}
     hd_col, gt_col = 6, 7
     for line in report.read_text().splitlines():
         if line.startswith("--- Bookkeeping"):
@@ -3255,6 +3435,12 @@ def read_pareto_point(report):
                 point["em_hd"] = float(cells[hd_col])
             if gt_col is not None and len(cells) > gt_col and cells[gt_col] not in ("", "-"):
                 point["gt_hd"] = float(cells[gt_col])
+        elif line.startswith("EM diverged to NaN: True"):
+            point["diverged"] = True
+        elif line.startswith("Viterbi HD:"):
+            point["viterbi_hd"] = float(line.split(":", 1)[1])
+        elif line.startswith("Viterbi Null fraction:"):
+            point["viterbi_null_frac"] = float(line.split(":", 1)[1])
         elif m := re.match(r"Anomaly fraction: [^(]*\((\d+)/(\d+) windows\)", line):
             point["gt_null_frac"] = 1 - int(m.group(1)) / int(m.group(2))
         elif m := re.match(r"State occupancy \(posterior, windows\): Null ([\d.eE+-]+), Outlier ([\d.eE+-]+)", line):
@@ -3310,7 +3496,7 @@ PARETO_TARGET_NULL_FRAC = 0.9
 
 
 def pareto_score(em_hd, null_frac, rho):
-    if null_frac >= 1 - 1e-3:
+    if null_frac >= 1 - 1e-2:
         return np.nan
     target = PARETO_TARGET_NULL_FRAC if rho is None or not np.isfinite(rho) else rho
     return em_hd + 1 - abs(null_frac - target)
@@ -3323,16 +3509,51 @@ def write_pareto(labels, reports, rhos=None):
     rhos = rhos or [None] * len(labels)
     df = pd.DataFrame([{"config": lab, **read_pareto_point(rep), "rho": rho, "report": str(rep)}
                        for lab, rep, rho in zip(labels, reports, rhos)])
-    df["score"] = [pareto_score(h, n, r) for h, n, r in zip(df["em_hd"], df["null_frac"], df["rho"].astype(float))]
-    df["pareto"] = pareto_mask(df["em_hd"].to_numpy(), df["null_frac"].to_numpy())
+    df["score"] = [pareto_score(h, n, r) for h, n, r in zip(df["viterbi_hd"], df["viterbi_null_frac"], df["rho"].astype(float))]
     out_dir = pathlib.Path(os.path.commonpath([str(r.parent) for r in reports]))
-    prefix = "" if reports[0].stem == "report" else f"{reports[0].stem}_"
+    stem = reports[0].stem
+    return save_pareto(df, out_dir, "" if stem == "report" else f"{stem}_", pareto_title(reports[0]), cmetric=pareto_color_metric(reports[0]))
+
+
+def pareto_color_metric(report):
+    from .utils import ALL_NULL_SEGMENT
+    return "Accuracy" if ALL_NULL_SEGMENT in pathlib.Path(report).parts else "ROC-AUC"
+
+
+def pareto_title(report):
+    import re
+    from .utils import all_null_title, ALL_NULL_SEGMENT, SHUFFLE_NULL_SEGMENT
+    path = pathlib.Path(report)
+    if ALL_NULL_SEGMENT in path.parts:
+        parts = path.parent.parts
+        i = next((i for i in range(len(parts) - 1, -1, -1) if re.fullmatch(r"[cw]\d+[km]?_s\d+[km]?\w*", parts[i])), None)
+        if i is not None:
+            while i + 1 < len(parts) and parts[i + 1] in ("site", ALL_NULL_SEGMENT, SHUFFLE_NULL_SEGMENT):
+                i += 1
+            if title := all_null_title(pathlib.Path(*parts[:i + 1]) / "scores.tsv"):
+                return title
+    parts = path.parent.parts + (path.stem,)
+    anchors = [i for i, p in enumerate(parts) if p in ("out", "reports")]
+    start = anchors[-1] + 1 if anchors else 0
+    if parts[start:start + 1] == ("msa",):
+        start += 1
+    end = next((i for i in range(start, len(parts)) if re.match(r"^\d+-\d+(?:[;_,]\d+-\d+)*$", parts[i])), None)
+    if end is None:
+        from .utils import get_locus_description
+        return get_locus_description(report)
+    return "/".join(parts[start:end + 1])
+
+
+def save_pareto(df, out_dir, prefix, name="", x="viterbi_null_frac", y="viterbi_hd",
+                xlabel="Viterbi null window fraction", ylabel="Viterbi Hellinger distance", cmetric="ROC-AUC"):
+    div = df["diverged"].fillna(False).astype(bool).to_numpy() if "diverged" in df else np.zeros(len(df), bool)
+    df["pareto"] = pareto_mask(*(np.where(div, np.nan, df[c].to_numpy(dtype=float)) for c in (y, x)))
     df = df.sort_values("score", ascending=False, na_position="last", kind="stable").reset_index(drop=True)
     df.to_csv(out_dir / f"{prefix}pareto.tsv", sep="\t", index=False)
     gt = df[["gt_null_frac", "gt_hd"]].dropna()
-    draw_pareto(df, gt, out_dir / f"{prefix}pareto.png")
+    draw_pareto(df, gt, out_dir / f"{prefix}pareto.png", x, y, xlabel, ylabel, name, cmetric)
 
-    cols = ["config", "score", "em_hd", "null_frac", *PARETO_METRICS]
+    cols = ["config", "score", y, x, *PARETO_METRICS]
     if not gt.empty:
         print(f"[phlag] pareto -- ground truth: HD {gt.iloc[0]['gt_hd']:.3f}, Null fraction {gt.iloc[0]['gt_null_frac']:.3f}")
     print(f"[phlag] pareto -- frontier ({int(df['pareto'].sum())}/{len(df)} configs):")
@@ -3347,31 +3568,40 @@ def write_pareto(labels, reports, rhos=None):
     return df
 
 
-def draw_pareto(df, gt, png_path):
+def pareto_display_label(config):
+    return " ".join(config.replace("--ap repulsion", "").split()) or config
+
+
+def draw_pareto(df, gt, png_path, x, y, xlabel, ylabel, name="", cmetric="ROC-AUC"):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    diverged = df.loc[df["diverged"].fillna(False).astype(bool), "config"].tolist() if "diverged" in df else []
+    if diverged:
+        df = df[~df["diverged"].fillna(False).astype(bool)]
     line_pt = 11
-    n_lines = len(df.dropna(subset=["null_frac", "em_hd"])) + (not gt.empty)
+    n_lines = len(df.dropna(subset=[x, y])) + (not gt.empty)
     fig_h = max(4.8, n_lines * line_pt / 72 + 1.3)
     fig, ax = plt.subplots(figsize=(9, fig_h))
-    fig.subplots_adjust(left=0.09, right=0.6, top=1 - 0.45 / fig_h, bottom=0.6 / fig_h)
-    auc = df["ROC-AUC"].to_numpy(dtype=float)
-    norm = matplotlib.colors.Normalize(*(np.nanmin(auc), np.nanmax(auc)) if np.isfinite(auc).any() else (0, 1))
+    fig.subplots_adjust(left=0.12, right=0.6, top=1 - (0.65 if name else 0.45) / fig_h, bottom=0.6 / fig_h)
+    auc = df[cmetric].to_numpy(dtype=float)
+    hi = min(np.nanmax(auc), 1.0) if np.isfinite(auc).any() else 1.0
+    lo = np.nanmin(auc) if np.isfinite(auc).any() else 0.0
+    norm = matplotlib.colors.Normalize(min(lo, hi - 0.05), hi)
     cmap = matplotlib.colormaps["viridis"].with_extremes(bad="#a3a29c")
-    for flag, marker, size, edge, name in ((False, "o", 64, "#fcfcfb", "Dominated"), (True, "^", 130, "#0b0b0b", "Pareto frontier")):
+    for flag, marker, size, edge, label in ((False, "o", 64, "#fcfcfb", "Dominated"), (True, "^", 130, "#0b0b0b", "Pareto frontier")):
         sub = df[df["pareto"] == flag]
-        sc = ax.scatter(sub["null_frac"], sub["em_hd"], s=size, marker=marker, c=sub["ROC-AUC"].astype(float), cmap=cmap, norm=norm,
-                        plotnonfinite=True, edgecolor=edge, linewidth=1.2, zorder=3 + flag, label=name)
-    front = df[df["pareto"]].sort_values("null_frac")
-    ax.plot(front["null_frac"], front["em_hd"], color="#0b0b0b", linewidth=1.5, alpha=0.4, zorder=2)
+        sc = ax.scatter(sub[x], sub[y], s=size, marker=marker, c=sub[cmetric].astype(float), cmap=cmap, norm=norm,
+                        plotnonfinite=True, edgecolor=edge, linewidth=1.2, zorder=3 + flag, label=label)
+    front = df[df["pareto"]].sort_values(x)
+    ax.plot(front[x], front[y], color="#0b0b0b", linewidth=1.5, alpha=0.4, zorder=2)
     cax = ax.inset_axes([0.03, 0.95, 0.3, 0.025])
     fig.colorbar(matplotlib.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, orientation="horizontal")
     cax.tick_params(labelsize=7)
-    cax.set_title("ROC-AUC", fontsize=8, loc="left")
-    points = [(row["config"], row["null_frac"], row["em_hd"], "#0b0b0b" if row["pareto"] else "#52514e")
-              for _, row in df.dropna(subset=["null_frac", "em_hd"]).iterrows()]
+    cax.set_title(cmetric, fontsize=8, loc="left")
+    points = [(pareto_display_label(row["config"]), row[x], row[y], "#0b0b0b" if row["pareto"] else "#52514e")
+              for _, row in df.dropna(subset=[x, y]).iterrows()]
     if not gt.empty:
         gx, gy = gt.iloc[0]
         ax.scatter([gx], [gy], s=260, marker="*", facecolor="none", edgecolor="#0b0b0b", linewidth=1.2, zorder=4, label="Ground truth")
@@ -3381,12 +3611,12 @@ def draw_pareto(df, gt, png_path):
     to_axes = ax.transData + ax.transAxes.inverted()
     gap = line_pt / (ax.get_window_extent().height * 72 / fig.dpi)
     clusters = []
-    for label, x, y, color in sorted(points, key=lambda p: -to_axes.transform((p[1], p[2]))[1]):
-        pos = to_axes.transform((x, y))
+    for label, px, py, color in sorted(points, key=lambda p: -to_axes.transform((p[1], p[2]))[1]):
+        pos = to_axes.transform((px, py))
         hit = next((c for c in clusters if label != "Ground truth" and c["labels"][0][0] != "Ground truth"
                     and np.hypot(*(c["pos"] - pos)) < 0.015), None)
         if hit is None:
-            clusters.append({"pos": pos, "xy": (x, y), "labels": [(label, color)]})
+            clusters.append({"pos": pos, "xy": (px, py), "labels": [(label, color)]})
         else:
             hit["labels"].append((label, color))
     lines = [(ci, lab, col) for ci, c in enumerate(clusters) for lab, col in c["labels"]]
@@ -3400,9 +3630,10 @@ def draw_pareto(df, gt, png_path):
             ax.plot([1.02, 1.02], [cy[-1], cy[0]], transform=ax.transAxes, clip_on=False, color="#c3c2b7", linewidth=0.8)
     for (_, label, color), ly in zip(lines, ys):
         ax.text(1.03, ly, label, transform=ax.transAxes, va="center", ha="left", fontsize=8, color=color)
-    ax.set_xlabel("Null fraction of windows (fitted: posterior; GT: true)")
-    ax.set_ylabel("Hellinger distance (Null vs Outlier)")
-    ax.set_title(f"Pareto frontier ({int(df['pareto'].sum())}/{len(df)} configs)", fontsize=10)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    if name:
+        ax.set_title(name, fontsize=10)
     ax.grid(color="#e8e7e3", linewidth=0.8)
     ax.set_axisbelow(True)
     for side in ("top", "right"):
@@ -3413,7 +3644,11 @@ def draw_pareto(df, gt, png_path):
     if not gt.empty:
         handles.append(Line2D([], [], marker="*", linestyle="none", markersize=13, markerfacecolor="none", markeredgecolor="#0b0b0b", label="Ground truth"))
     ax.legend(handles=handles, frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(0, 0.92))
-    fig.savefig(png_path, dpi=150)
+    if diverged:
+        ax.annotate("EM diverged to NaN:\n" + "\n".join(map(pareto_display_label, diverged)), xy=(0, 0), xycoords=("axes fraction", ax.xaxis.label),
+                    xytext=(0, -10), textcoords="offset points", va="top", ha="left", fontsize=8, color="#0b0b0b",
+                    bbox=dict(boxstyle="round,pad=0.5", facecolor="#fcfcfb", edgecolor="#d1495b", linewidth=1))
+    fig.savefig(png_path, dpi=150, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
 
 
@@ -3449,23 +3684,163 @@ def split_prior_values(label, argv):
 
 
 _IN_PARETO = False
+PHLAG_OUTPUT_GLOBS = ("report*", "*.fit.pkl", "em*.png", "states.png", "relerr.png", "correlations.png", "topologies_3d.png", "kmeans_kstar_*", "*pareto*", "*_bootstrap*")
+_PARETO_EM_FITS = None
+_PARETO_EM_REUSE = None
 
 
-def run_pareto(raw_argv):
-    global _IN_PARETO
+def _quiet_configs(runs, desc, fn):
+    import contextlib
+    results = []
+    bar = tqdm(runs, desc=f"[phlag] {desc}", unit="config", file=sys.stderr, dynamic_ncols=True)
+    for lab, run_argv in bar:
+        bar.set_postfix_str(lab)
+        with open(os.devnull, "w") as dn, contextlib.redirect_stdout(dn), contextlib.redirect_stderr(dn):
+            results.append(fn(lab, run_argv))
+    bar.close()
+    return results
+
+
+def split_add_pareto(argv):
+    if "--add-pareto" not in argv:
+        return argv, []
+    i = argv.index("--add-pareto")
+    if i + 1 == len(argv):
+        sys.exit("[phlag] --add-pareto needs flags after it")
+    return argv[:i], argv[i + 1:]
+
+
+def add_pareto_configs(raw_argv, extra, parser):
+    import itertools
+    base = split_multi(split_toggles(raw_argv, parser, chain=True)[0], parser)[0]
+    toks = set(base + extra)
+    auto = (["--ap", "repulsion"] if "--lam" in extra and "--ap" not in toks else []) + \
+           (["--beta", PARETO_CROSS["--beta"]] if "--rho" in extra and not {"--beta", "--beta-prime"} & toks else [])
+    flat, multis = split_multi(extra, parser)
+    runs = []
+    for combo in itertools.product(*[vals for _, _, vals in multis]):
+        cfg = list(flat)
+        for (idx, _, _), v in zip(multis, combo):
+            cfg[idx] = v
+        runs += split_prior_values(" ".join(cfg), base + cfg + auto)
+    return runs
+
+
+def pareto_configs(raw_argv, extra=()):
     runs = expand_toggles_and_multi(raw_argv, build_parser(), "phlag", chain=True, labeled=True)
     runs = [r for lab, argv in runs or [] for r in split_prior_values(lab, argv)]
+    parser = build_parser()
+    runs = [(lab, argv) for lab, argv in runs
+            if not ("--lam" in lab.split() and parser.parse_known_args(argv)[0].alt_emission_parameterization != "repulsion")
+            and not ("repulsion" in lab.split() and "--lam" not in lab.split())]
+    if raw_argv[-len(PARETO_PRESET) + 1:] == PARETO_PRESET[1:]:
+        runs = [(lab, argv) for lab, argv in runs if keep_pareto_preset(lab)]
+    if extra:
+        added = add_pareto_configs(raw_argv, list(extra), parser)
+        print(f"[phlag] --add-pareto -- {len(added)} extra configs: {', '.join(lab for lab, _ in added)}")
+        runs += added
+    if len(runs) < 2:
+        sys.exit("[phlag] pareto needs multiple configs (-b toggles or multi-value flags)")
+    return runs
+
+
+def run_pareto_em(raw_argv, mode="pareto-em", extra=()):
+    global _PARETO_EM_FITS, _PARETO_EM_REUSE
+    argv, plot_pareto = strip_pareto_plot(raw_argv)
+    reuse = {}
+    if "--pareto-fits" in argv[:-1]:
+        i = argv.index("--pareto-fits")
+        src = pathlib.Path(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
+        if src.exists():
+            import pandas as pd
+            reuse = {c: fit_path_for(r) for c, r in pd.read_csv(src, sep="\t")[["config", "report"]].itertuples(index=False)}
+    runs = pareto_configs(add_pareto_preset(argv), extra)
+    explicit_o = "-o" in argv[:-1]
+    if explicit_o:
+        for _, run_argv in runs:
+            run_argv[run_argv.index("-o") + 1] = argv[argv.index("-o") + 1]
+    def fit_config(lab, run_argv):
+        global _PARETO_EM_FITS, _PARETO_EM_REUSE
+        _PARETO_EM_FITS, _PARETO_EM_REUSE = [], reuse.get(lab)
+        run(run_argv)
+        return _PARETO_EM_FITS
+    try:
+        per_config = _quiet_configs(runs, mode, fit_config)
+    finally:
+        _PARETO_EM_FITS = _PARETO_EM_REUSE = None
+    if len({len(f) for f in per_config}) != 1:
+        sys.exit(f"[phlag] {mode}: configs produced different numbers of fits; can't pair them up")
+    labels = [lab for lab, _ in runs]
+    o_path = pathlib.Path(argv[argv.index("-o") + 1]) if explicit_o else None
+    if o_path is not None:
+        for d in {p.output_file.parent for fits in per_config for p in fits}:
+            while d != o_path.parent and d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+                d = d.parent
+    results = []
+    for fits in zip(*per_config):
+        points = [p.pareto_hmm_point() if mode == "pareto-hmm" else p.pareto_em_point() for p in fits]
+        scores = np.array([pareto_score(h, n, p.args.rho) for (h, n), p in zip(points, fits)], dtype=float)
+        if mode == "pareto-transition":
+            em_hd = np.array([h for h, _ in points], dtype=float)
+            closeness = np.array([-abs(n - (PARETO_TARGET_NULL_FRAC if p.args.rho is None else p.args.rho))
+                                  for (_, n), p in zip(points, fits)], dtype=float)
+            closeness[~np.isfinite(scores)] = np.nan
+            front = pareto_mask(em_hd, closeness)
+            trans = np.full(len(fits), np.nan)
+            for i in np.flatnonzero(front):
+                trans[i] = fits[i].viterbi_transitions()
+            key = np.where(np.isfinite(trans), trans, np.inf)
+            best_i = min(range(len(fits)), key=lambda i: (key[i], -np.nan_to_num(scores[i], nan=-np.inf))) if front.any() else 0
+            print(f"[phlag] {mode} -- configs (frontier {int(front.sum())}/{len(fits)}):")
+            for i in sorted(range(len(fits)), key=lambda i: (not front[i], key[i])):
+                print(f"  {'*' if i == best_i else ('F' if front[i] else ' ')} transitions {trans[i]:>6.0f}  score {scores[i]:.3f}  "
+                      f"em_hd {points[i][0]:.3f}  null_frac {points[i][1]:.3f}  {labels[i]}")
+            note = f"transitions {trans[best_i]:.0f}, "
+        else:
+            best_i = int(np.nanargmax(scores)) if np.isfinite(scores).any() else 0
+            print(f"[phlag] {mode} -- config scores:")
+            for i in np.argsort(np.where(np.isfinite(scores), -scores, np.inf), kind="stable"):
+                print(f"  {'*' if i == best_i else ' '} {scores[i]:.3f}  em_hd {points[i][0]:.3f}  null_frac {points[i][1]:.3f}  {labels[i]}")
+            note = ""
+        best, base_out = fits[best_i], fits[0].output_file
+        best.output_file = (o_path if len(per_config[0]) == 1 else base_out) if explicit_o else base_out.parent / mode / base_out.name
+        best.output_file.parent.mkdir(parents=True, exist_ok=True)
+        best.compute_output()
+        title = {"pareto-em": "Pareto-EM", "pareto-transition": "Pareto-transition", "pareto-hmm": "Pareto-HMM"}[mode]
+        best.output_str, _ = merge_missing_report_lines(
+            best.output_str, f"\n{title} config: {labels[best_i]} ({note}score {scores[best_i]:.3f}, em_hd {points[best_i][0]:.3f}, null_frac {points[best_i][1]:.3f})")
+        best.save_output()
+        if needs_plotter(best.args.plot):
+            PhlagPlotter(best)
+        if plot_pareto or mode == "pareto-hmm":
+            import pandas as pd
+            bp = read_pareto_point(best.output_file)
+            df = pd.DataFrame([{"config": lab, "em_hd": h, "null_frac": n, **dict(zip(("viterbi_hd", "viterbi_null_frac"), p.viterbi_point())),
+                                **{m: bp[m] if i == best_i else np.nan for m in PARETO_METRICS},
+                                "gt_hd": bp["gt_hd"], "gt_null_frac": bp["gt_null_frac"], "rho": p.args.rho, "score": sc,
+                                "report": str(best.output_file) if i == best_i else "", "chosen": i == best_i,
+                                "diverged": p.em_diverged_at is not None}
+                               for i, (lab, (h, n), p, sc) in enumerate(zip(labels, points, fits, scores))])
+            out = best.output_file
+            save_pareto(df, out.parent, "" if out.stem == "report" else f"{out.stem}_", pareto_title(out), cmetric=pareto_color_metric(out))
+        results.append(best.output_file)
+    return results
+
+
+def run_pareto(raw_argv, extra=()):
+    global _IN_PARETO
+    runs = pareto_configs(raw_argv, extra)
     if "-o" in raw_argv[:-1]:
         out = pathlib.Path(raw_argv[raw_argv.index("-o") + 1])
         for lab, argv in runs:
             if lab != "baseline":
                 argv[argv.index("-o") + 1] = str(out.parent / "_".join(t.lstrip("-") for t in lab.split()) / out.name)
-    if not runs or len(runs) < 2:
-        sys.exit("[phlag] --plot pareto needs multiple configs (-b toggles or multi-value flags)")
     labels = [lab for lab, _ in runs]
     _IN_PARETO = True
     try:
-        per_config = [_flatten_reports(run(run_argv)) for _, run_argv in runs]
+        per_config = _quiet_configs(runs, "pareto", lambda _, run_argv: _flatten_reports(run(run_argv)))
     finally:
         _IN_PARETO = False
     if len({len(r) for r in per_config}) != 1:
@@ -3475,12 +3850,17 @@ def run_pareto(raw_argv):
 
 
 def run(argv=None):
-    raw_argv = list(argv) if argv is not None else sys.argv[1:]
-    if "--pareto" in raw_argv:
+    raw_argv, extra = split_add_pareto(list(argv) if argv is not None else sys.argv[1:])
+    mode, rest = split_pareto_flag(raw_argv)
+    if isinstance(mode, str):
+        return run_pareto_em(rest, f"pareto-{mode}", extra)
+    if mode:
         raw_argv = expand_pareto_flag(raw_argv)
     stripped, pareto = strip_pareto_plot(raw_argv)
     if pareto:
-        return run_pareto(stripped)
+        return run_pareto(stripped, extra)
+    if extra:
+        sys.exit("[phlag] --add-pareto needs --pareto or --plot pareto")
     runs = expand_toggles_and_multi(raw_argv, build_parser(), "phlag")
     if runs is not None:
         return [run(run_argv) for run_argv in runs]

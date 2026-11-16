@@ -463,6 +463,8 @@ class ParamsGaussianHMMEmissions(NamedTuple):
 
 COV_FLOOR = 1e-5
 COV_FLOOR_FIX = 1e-7
+SIGMA_MIN = 1e-2
+EIG_FLOOR_REL = 1e-3
 
 
 class EmissionParam(Enum):
@@ -488,7 +490,7 @@ class PhlagHMMEmissions(HMMEmissions):
         anneal_boost: float = 2.0,
         n_iters: int = 10,
         increment_steps: int = 5,
-        sigma_min: float = 1e-2,
+        sigma_min: float = SIGMA_MIN,
         anchor_dims: Tuple[int, ...] = (),
         anchor_value: float = 0.0,
         cov_floor: float = COV_FLOOR,
@@ -1063,7 +1065,7 @@ class PhlagHMM(HMM):
                 penalty_lambda_anneal=kwargs.get("penalty_lambda_anneal", False),
                 n_iters=kwargs.get("n_iters", 10),
                 increment_steps=kwargs.get("increment_steps", 5),
-                sigma_min=kwargs.get("sigma_min", 1e-2),
+                sigma_min=kwargs.get("sigma_min", SIGMA_MIN),
                 anchor_dims=kwargs.get("anchor_dims", ()),
                 anchor_value=kwargs.get("anchor_value", 0.0),
                 cov_floor=kwargs.get("cov_floor", COV_FLOOR),

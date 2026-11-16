@@ -52,6 +52,7 @@ from bench.cli.benchmark import (
 )
 from bench.cli.split_script import parse_commands, split_command
 from phlag.caster import format_val, int_or_abbrev, parse_ws_from_path, signal_of_path
+from phlag.phlag import PARETO_PRESET
 from phlag.utils import (
     TopologiesAction, normalize_topologies, gaussian_hellinger2_nd,
     ADMIXTURE_DIVERGENCE_THRESHOLD_MYR,
@@ -115,7 +116,7 @@ _BETA_FLAGS = {"--beta", "--beta-prime"}
 _METRIC_PANEL_COLUMN = {
     "f1": "in_panel_a",
     "em_hd": "in_panel_em_divergence",
-    "em_gt_hd": "in_panel_em_divergence",
+    "gt_hd": "in_panel_em_divergence",
     "null_kl_agg": "in_panel_relerr",
     "alt_kl_agg": "in_panel_relerr",
 }
@@ -159,7 +160,7 @@ def _null_col_val(col_vals):
 # their bar/violin y-axis is pinned to [0, 1] with 0.2-step ticks (see
 # _apply_bounded_yaxis) instead of autoscaling/whisker-clipping to whatever a
 # given cell's data happens to span, so figures stay comparable to each other.
-_BOUNDED_METRICS = {"f1", "tpr", "fpr", "em_hd", "em_gt_hd", "roc_auc", "transition_null_to_alt", "transition_alt_to_null"} | {
+_BOUNDED_METRICS = {"f1", "accuracy", "tpr", "fpr", "em_hd", "gt_hd", "roc_auc", "transition_null_to_alt", "transition_alt_to_null"} | {
     f"{prefix}_transition_{move}"
     for prefix in ("fitted", "gt", "viterbi")
     for move in ("null_to_null", "null_to_alt", "alt_to_null", "alt_to_alt")
@@ -182,12 +183,12 @@ _DATA_COLUMN_AXES = {
 # Same idea as _DATA_COLUMN_AXES, but these have no fixed enumeration --
 # their values are whatever's actually on disk, so the default list (when not
 # given explicitly in `axes`) is discovered from runs.tsv via
-# _discover_row_values instead of a static constant. em_hd_bin/em_gt_hd_bin
+# _discover_row_values instead of a static constant. em_hd_bin/gt_hd_bin
 # are a further special case within this: their enumeration comes from
 # CrossRunAnalysis._bin_specs (compute_hd_bin_edges), not a fresh runs.tsv
 # scan -- see _discover_row_values.
 _DYNAMIC_ROW_AXES = {
-    "category", "subcategory", "merged_category", "em_hd_bin", "em_gt_hd_bin", "pattern",
+    "category", "subcategory", "merged_category", "em_hd_bin", "gt_hd_bin", "pattern",
     "anomaly_fraction", "outlier_pct",
 }
 
@@ -209,6 +210,7 @@ def _add_derived_columns(df):
         n = (tp + fp + fn + tn).where(lambda v: v > 0)
         df["alt_prop_gt"] = (tp + fn) / n
         df["alt_prop_pred"] = (tp + fp) / n
+        df["viterbi_null_frac"] = 1 - df["alt_prop_pred"]
     return df
 
 
@@ -235,7 +237,7 @@ def _row_axis_display(name, value):
 
 _ROW_AXIS_TITLE_PREFIX = {
     "fraction_bin": "outlier fraction", "anomaly_fraction": "outlier fraction", "outlier_pct": "outlier",
-    "em_hd_bin": "EM HD", "em_gt_hd_bin": "EM GT HD",
+    "em_hd_bin": "EM HD", "gt_hd_bin": "EM GT HD",
 }
 
 
@@ -354,6 +356,11 @@ _MIRRORED_SPECS = CASTER_ARG_SPECS + PHLAG_ARG_SPECS
 _PARSER = _build_parser()
 _PARSER.add_argument("--emission-param", dest="emission_param", default="free")
 _RECORDED_DEFAULTS = {**PHLAG_SEGMENT_DEFAULTS, "emission_param": "free"}
+_PARETO_MODE_DESTS = {"pareto"}
+_PARETO_SWEPT_DESTS = {"beta_prime"} | {
+    _PARSER._option_string_actions[t].dest for t in PARETO_PRESET
+    if t in _PARSER._option_string_actions
+}
 # Every option string (both short and long form, e.g. "-n" AND "--normalize")
 # that the real parser registers for a mirrored dest -- not just the one
 # canonical token CASTER_ARG_SPECS/PHLAG_ARG_SPECS happens to list, so a
@@ -412,6 +419,9 @@ def _args_to_flags(recorded):
         if kind in ("bool", "tristate"):
             if value is not None:
                 flags.append(flag if value else "--no-" + flag[2:])
+        elif kind == "optional":
+            if value:
+                flags.append(flag if value is True else f"{flag} {value}")
         elif kind is True:
             if value:
                 flags.append(flag)
@@ -428,7 +438,7 @@ class CrossRunAnalysis:
     each run's own args.json, then all rendered via plot: pass "tpr_fpr" in
     `metrics` for the per-config-color TPR/FPR scatter grid, any other metric
     name for a bar/violin subplot -- including the gt_stats.txt-derived ones
-    (em_gt_hd, null_/alt_/pooled_mean_<topo>, null_/alt_/pooled_var_<topo>,
+    (gt_hd, null_/alt_/pooled_mean_<topo>, null_/alt_/pooled_var_<topo>,
     null_/alt_/pooled_cov_<topo1>_<topo2>), which benchmark.py resummarizes
     from caster's gt_stats.txt into every runs.tsv row, so there's no need to
     read gt_stats.txt directly here any more. `root` overrides the default
@@ -458,20 +468,20 @@ class CrossRunAnalysis:
         self._match_cache = {}
         self._gt_hd_topologies = None
 
-    def pick_nodes_by_em_gt_hd(self, quantiles=(0.05, 0.35, 0.65, 0.95), dist_type="gaussian",
+    def pick_nodes_by_gt_hd(self, quantiles=(0.05, 0.35, 0.65, 0.95), dist_type="gaussian",
                                 window=1000, step=None):
         """
         Ranks every source_leaf (category/subcategory/node) in
         self.root/<dist_type>/w<window>_s<step>/runs.tsv (the free/free, no
-        --rho/--beta base run -- see bench/script.sh) by its mean em_gt_hd
+        --rho/--beta base run -- see bench/script.sh) by its mean gt_hd
         across patterns, and returns the source_leaf at each requested
-        quantile: a small set of nodes spanning easy (low em_gt_hd) to hard
-        (high em_gt_hd) test cases. step defaults to window (non-overlapping).
+        quantile: a small set of nodes spanning easy (low gt_hd) to hard
+        (high gt_hd) test cases. step defaults to window (non-overlapping).
         """
         step = window if step is None else step
         run_dir = Path(self.root) / dist_type / f"w{format_val(window)}_s{format_val(step)}"
         runs = pd.read_csv(run_dir / "runs.tsv", sep="\t")
-        node_hd = runs.groupby("source_leaf")["em_gt_hd"].mean().sort_values()
+        node_hd = runs.groupby("source_leaf")["gt_hd"].mean().sort_values()
         idx = [int(q * (len(node_hd) - 1)) for q in quantiles]
         return node_hd.iloc[idx]
 
@@ -552,10 +562,18 @@ class CrossRunAnalysis:
         if cached is not None:
             return cached
         matches = []
+        pareto_given = next((_typed_value(f, v) for f, v in flags.items() if _FLAG_TO_DEST.get(f) == "pareto"), False) or False
         for run_dir in self._all_leaf_dirs():
             if any(kw in str(run_dir) for kw in exclude_keywords):
                 continue
             recorded = self._get_args(run_dir)
+            recorded_mode = recorded.get("pareto") or False
+            if recorded_mode:
+                if recorded_mode != pareto_given:
+                    continue
+                if _matches_flags(recorded, {f: v for f, v in flags.items() if _FLAG_TO_DEST.get(f) not in _PARETO_SWEPT_DESTS}):
+                    matches.append(run_dir)
+                continue
             if _matches_flags(recorded, flags):
                 matches.append(run_dir)
         self._match_cache[key] = matches
@@ -649,13 +667,13 @@ class CrossRunAnalysis:
         agg axis (e.g. "category") that wasn't given an explicit list in
         `axes`. merged_category isn't itself a runs.tsv column, so it's
         derived here the same way _load_configs_runs derives it. em_hd_bin/
-        em_gt_hd_bin aren't runs.tsv columns either, and unlike
+        gt_hd_bin aren't runs.tsv columns either, and unlike
         merged_category their enumeration isn't cheap to rederive from a
         single row (it's the bin edges compute_hd_bin_edges already computed
         once, over the whole dataset) -- so this returns those edges'
         labels directly instead of rescanning disk; raises if
         compute_hd_bin_edges hasn't been called yet."""
-        if col in ("em_hd_bin", "em_gt_hd_bin") or col in self._bin_specs:
+        if col in ("em_hd_bin", "gt_hd_bin") or col in self._bin_specs:
             if col not in self._bin_specs:
                 raise RuntimeError(f"{col!r} needs cra.compute_hd_bin_edges() called first")
             return [label for label, _, _ in self._bin_specs[col][1]]
@@ -681,7 +699,7 @@ class CrossRunAnalysis:
 
     def _discover_numeric_column(self, col, exclude_keywords=()):
         """Every (non-null) value `col` takes across runs.tsv rows on disk --
-        used by compute_hd_bin_edges to get em_hd/em_gt_hd's full observed
+        used by compute_hd_bin_edges to get em_hd/gt_hd's full observed
         range for fixed bin edges, same disk scan shape as
         _discover_row_values but returning raw values (for min/max), not
         distinct ones."""
@@ -699,8 +717,8 @@ class CrossRunAnalysis:
 
     def compute_hd_bin_edges(self, exclude_keywords=()):
         """Computes and caches HD_NUM_BINS=6 equal-width bin edges (see
-        _compute_hd_bin_edges) for em_hd and em_gt_hd across the WHOLE
-        dataset on disk, registering "em_hd_bin"/"em_gt_hd_bin" as
+        _compute_hd_bin_edges) for em_hd and gt_hd across the WHOLE
+        dataset on disk, registering "em_hd_bin"/"gt_hd_bin" as
         row-filterable axes usable in plot()'s `agg`/`axes` just like
         x_bin or fraction_bin (see _DYNAMIC_ROW_AXES/_discover_row_values) --
         _load_configs_runs adds the actual columns from these fixed edges
@@ -710,9 +728,9 @@ class CrossRunAnalysis:
         purpose -- see _plot_heatmap_hd_bin), so the bin boundaries (and
         therefore what's comparable across figures) stay the same across
         different agg/axes choices. Call this once, right after
-        construction, before any plot()/agg use of em_hd_bin/em_gt_hd_bin --
+        construction, before any plot()/agg use of em_hd_bin/gt_hd_bin --
         a use before this raises (see _discover_row_values)."""
-        for col, bin_col in (("em_hd", "em_hd_bin"), ("em_gt_hd", "em_gt_hd_bin")):
+        for col, bin_col in (("em_hd", "em_hd_bin"), ("gt_hd", "gt_hd_bin")):
             values = self._discover_numeric_column(col, exclude_keywords)
             self._bin_specs[bin_col] = (col, _compute_hd_bin_edges(values))
 
@@ -2666,7 +2684,7 @@ class CrossRunAnalysis:
         follow-up print_configs() (no args) can reuse them without
         re-resolving. Renders one bar/violin per config for each metric in
         `metrics` (any
-        runs.tsv numeric column -- "f1", "em_hd", "em_gt_hd", "null_kl_agg",
+        runs.tsv numeric column -- "f1", "em_hd", "gt_hd", "null_kl_agg",
         "alt_kl_agg", "transition_null_to_alt", "roc_auc", ... -- or the
         special name "tpr_fpr", which renders the full fraction_bin x column x
         x_bin TPR/FPR scatter grid as its own figure instead of a bar/violin,
@@ -2679,7 +2697,7 @@ class CrossRunAnalysis:
         shared legend (config -> color) sits in the corner rather than
         repeating config names as x-ticks on every subplot. An element of
         `metrics` may itself be a tuple of metric names (e.g. metrics=["f1",
-        ("em_hd", "em_gt_hd")]) -- those metrics share ONE subplot instead
+        ("em_hd", "gt_hd")]) -- those metrics share ONE subplot instead
         of each getting its own: one bar/violin per (config, metric) pair,
         grouped by config along x with metric as the sub-bar hue (own
         in-subplot legend), rather than the usual config-colored single bar.
@@ -2688,7 +2706,7 @@ class CrossRunAnalysis:
 
         Every bar/violin subplot pins its y-axis to [0, 1] with 0.2-step
         ticks when its metric(s) are all in _BOUNDED_METRICS ("f1", "em_hd",
-        "em_gt_hd", "roc_auc", "transition_null_to_alt",
+        "gt_hd", "roc_auc", "transition_null_to_alt",
         "transition_alt_to_null" -- proportions/bounded distances), instead
         of autoscaling or (for violin) _clip_axis_to_whiskers' outlier-based
         clipping, so these figures stay comparable to each other -- see
@@ -2725,11 +2743,11 @@ class CrossRunAnalysis:
         fraction_bin (rows, 2) x hd_bin (columns, HD_NUM_BINS=6) -- e.g.
         metrics=["f1"] with 2 configs gives 2 bars/cell x 2 rows x 6 columns.
         hd_bin here is recomputed fresh across ALL of `configs`' pooled
-        em_gt_hd values (same equal-width-bins-over-the-observed-range logic
+        gt_hd values (same equal-width-bins-over-the-observed-range logic
         as BenchmarkStats._compute_hd_bins in benchmark.py) rather than
         trusting each leaf's own runs.tsv hd_bin column -- that column's edges
         are computed per underlying benchmark run, so pooling leaf dirs with
-        different em_gt_hd ranges (e.g. a config spanning several lam values)
+        different gt_hd ranges (e.g. a config spanning several lam values)
         would otherwise mix many mutually-inconsistent boundary strings
         instead of one shared 6-bin axis. Ignored when plot_type="heatmap".
 
@@ -2875,11 +2893,13 @@ class CrossRunAnalysis:
             return self._plot_branches(axes, run, metrics, exclude_keywords=exclude_keywords, title=title, dir=dir)
         if run is not None:
             return self._plot_run(axes, run, metrics, exclude_keywords=exclude_keywords, logy=logy, title=title, dir=dir)
+        if plot_type == "ranked":
+            return self._plot_ranked(axes, metrics, exclude_keywords, agg, title, options or {}, color=color)
         assert plot_type in ("bar", "violin", "heatmap", "line", "scatter")
         assert grid_by in (None, "hd_bin") or plot_type == "heatmap"
         assert grid_by is None or plot_type != "line"
         options = options or {}
-        if options.get("topologies") and "em_gt_hd" in [m for p in metrics for m in (p if isinstance(p, tuple) else (p,))]:
+        if options.get("topologies") and "gt_hd" in [m for p in metrics for m in (p if isinstance(p, tuple) else (p,))]:
             self._gt_hd_topologies = _parse_topology_subset(options["topologies"])
         logx, interp = bool(options.get("logx")), bool(options.get("interp"))
         logy = options.get("logy", logy)
@@ -2924,6 +2944,15 @@ class CrossRunAnalysis:
         dfs = _load_configs_runs(configs, self._row_filters, self._bin_specs, self._get_args, self._gt_hd_topologies)
         if {x, y, c} & set(_TOPOLOGY_GT_HD_COLUMNS):
             dfs = {label: _topology_gt_hd(d, self._get_args) for label, d in dfs.items()}
+        for col in {x, y, c} - {None}:
+            if col.startswith("--"):
+                dest = _strip_flag(col).replace("-", "_")
+                for d in dfs.values():
+                    if not d.empty:
+                        d[col] = [self._row_flag_value(*k, dest) for k in
+                                  zip(d["_source_dir"], d["source_leaf"], d["pattern"].astype(str), d["report_path"])]
+        if "null_accuracy" in {x, y, c}:
+            dfs = {label: self._attach_null_accuracy(d) for label, d in dfs.items()}
         for col in (x, y) + ((c,) if c else ()):
             if not any(col in d.columns for d in dfs.values()):
                 raise ValueError(f"{col!r} is not a runs.tsv column (see cra.columns)")
@@ -2943,7 +2972,7 @@ class CrossRunAnalysis:
         for i, (label, d_all) in enumerate(dfs.items()):
             if d_all.empty or x not in d_all.columns or y not in d_all.columns:
                 continue
-            rhos = []
+            rhos, pts = [], []
             for ax, fv in zip(axs.flat, facets):
                 d = d_all if facet is None else d_all[d_all[facet] == fv] if facet in d_all.columns else d_all.iloc[:0]
                 d = d[np.isfinite(d[x].astype(float)) & np.isfinite(d[y].astype(float))]
@@ -2966,6 +2995,7 @@ class CrossRunAnalysis:
                            zorder=2)
                 rho = stats.spearmanr(d[x], d[y]).correlation if len(d) > 2 else np.nan
                 rhos.append((rho, len(d)))
+                pts.append(d[[x, y]].astype(float))
                 if facet is not None:
                     ax.text(0.02, 0.98 - 0.06 * i, f"ρ={rho:.2f}, n={len(d)}", transform=ax.transAxes, fontsize=7, va="top",
                             color="black" if spec else _config_color(i))
@@ -2973,7 +3003,9 @@ class CrossRunAnalysis:
                 continue
             handles.append(matplotlib.lines.Line2D([], [], marker="os^vD<>"[i % 7] if spec else "o", linestyle="",
                                                    color="gray" if spec else _config_color(i)))
-            labels.append(label if facet is not None else f"{label} (ρ={rhos[0][0]:.2f}, n={rhos[0][1]})")
+            mx, my = pd.concat(pts).mean()
+            means = f"mean {_scatter_axis_label(x, self._gt_hd_topologies)}={mx:.3f}, {_scatter_axis_label(y, self._gt_hd_topologies)}={my:.3f}"
+            labels.append(f"{label} ({means})" if facet is not None else f"{label} (ρ={rhos[0][0]:.2f}, n={rhos[0][1]}, {means})")
         if not handles:
             raise ValueError(f"No {x}/{y} values for {[l for l, _ in configs]}")
         for ax, fv in zip(axs.flat, facets):
@@ -3004,6 +3036,136 @@ class CrossRunAnalysis:
             cax = fig.add_axes([right + 0.15 / fig.get_figwidth(), bottom, 0.15 / fig.get_figwidth(), top - bottom])
             fig.colorbar(matplotlib.cm.ScalarMappable(norm=spec["norm"], cmap=spec["cmap"]), cax=cax,
                          label=_scatter_axis_label(c))
+        return fig
+
+    def _row_flag_value(self, source_dir, source_leaf, pattern, report_path, dest):
+        args = self._get_args(Path(source_dir))
+        pareto = args.get("pareto")
+        if not pareto or dest not in ("rho", "beta", "lam"):
+            return args.get(dest)
+        mode = "pareto" if pareto is True else f"pareto-{pareto}"
+        v = _config_param(_chosen_pareto_config(source_dir, source_leaf, pattern, report_path, mode), dest)
+        return pd.to_numeric(v, errors="coerce")
+
+    def _all_null_twin(self, run_dir):
+        want = {k: v for k, v in self._get_args(Path(run_dir)).items() if k != "all_null"}
+        return next((d for d in self._all_leaf_dirs() if self._get_args(d).get("all_null")
+                     and {k: v for k, v in self._get_args(d).items() if k != "all_null"} == want), None)
+
+    def _attach_null_accuracy(self, d):
+        if d.empty:
+            return d
+        parts = []
+        for src, g in d.groupby("_source_dir", sort=False):
+            twin = self._all_null_twin(src)
+            if twin is None:
+                raise ValueError(f"no --all-null twin for {src}")
+            acc = pd.read_csv(twin / "runs.tsv", sep="\t", usecols=["run_id", "accuracy"]).set_index("run_id")["accuracy"]
+            parts.append(g.assign(null_accuracy=g["run_id"].map(acc)))
+        return pd.concat(parts)
+
+    def _plot_ranked(self, axes, metrics, exclude_keywords, agg, title, options, color=None):
+        """plot_type="ranked", metrics=[sort_col, y]: x = runs (source_leaf::pattern)
+        ranked by sort_col (e.g. "bl", "gt_hd", "outlier"), y = metric, one dot per
+        run per mode, colored by mode. options["modes"] (default all): "pareto",
+        "pareto-em", "pareto-transition", "pareto-hmm", "best" (per-run max of y over the
+        <pattern>_pareto.tsv sweep). One row per remaining config. options["diff"]=True:
+        y = best - mode per run instead, marker = mode, color = --rho/--beta/--lam of
+        the config that mode chose (viridis; gray = none/n/a). options["split"]
+        (default 2): stacked panels the ranked runs are cut into."""
+        if len(metrics) != 2:
+            raise ValueError(f"plot_type='ranked' takes metrics=[sort_col, y], got {metrics}")
+        x, y = (_SCATTER_COLUMN_ALIASES.get(m, m) for m in metrics)
+        modes = _as_list(options.get("modes", list(_RANKED_MODES)))
+        base = {k: v for k, v in axes.items() if _FLAG_TO_DEST.get(k) not in _PARETO_MODE_DESTS}
+        mode_tokens = {"pareto", "pareto-em", "pareto-transition", "pareto-hmm"}
+        rows = {}
+        for mode in modes:
+            value = _RANKED_MODES[mode]
+            try:
+                configs = self.resolve_configs_cartesian({**base, "--pareto": value}, exclude_keywords=exclude_keywords, agg=agg)
+            except ValueError:
+                configs = []
+            configs = [(l, d) for l, d in configs if d]
+            if not configs:
+                warnings.warn(f"ranked: no --pareto {'' if value is True else value} runs for {base}".replace("  ", " "))
+                continue
+            for label, d in _load_configs_runs(configs, self._row_filters, self._bin_specs, self._get_args).items():
+                if d.empty or x not in d.columns:
+                    continue
+                if mode == "best":
+                    d = _best_pareto_rows(d, y)
+                elif y not in d.columns:
+                    continue
+                key = " ".join(t for t in label.split() if t not in mode_tokens) or "all"
+                rows.setdefault(key, {})[mode] = d.assign(_y=d[y].astype(float) if y in d.columns else np.nan)
+        if not rows:
+            raise ValueError(f"No ranked {x}/{y} values for {axes}")
+        diff = bool(options.get("diff"))
+        param = _RANKED_COLOR_PARAMS.get(color, color) if diff else None
+        if diff:
+            if param not in (None, "rho", "beta", "lam"):
+                raise ValueError(f"ranked diff: color must be --rho/--beta/--lam, got {color!r}")
+            for by_mode in rows.values():
+                best = by_mode.pop("best", None)
+                if best is None:
+                    raise ValueError("ranked diff needs 'best' in modes")
+                best_y = best.set_index("run_id")["_y"]
+                for mode, d in by_mode.items():
+                    d = d.assign(_y=d["run_id"].map(best_y) - d["_y"])
+                    if param:
+                        d = d.assign(_c=[_config_param(_chosen_pareto_config(*k, mode), param) for k in
+                                         zip(d["_source_dir"], d["source_leaf"], d["pattern"].astype(str), d["report_path"])])
+                    by_mode[mode] = d
+        spec = _color_spec([pd.to_numeric(v, errors="coerce") for by_mode in rows.values() for d in by_mode.values()
+                            for v in d["_c"]], param, cmap="viridis") if param else None
+        split = int(options.get("split", 2))
+        n_max = max(len({r for d in by_mode.values() for r in d["run_id"]}) for by_mode in rows.values())
+        fig, axs = plt.subplots(len(rows) * split, 1, figsize=(min(60, max(10, 0.05 * n_max / split)) + (1.2 if spec else 0),
+                                                               4 * len(rows) * split), squeeze=False)
+        handles = {}
+        for r_i, (key, by_mode) in enumerate(rows.items()):
+            sort_vals = pd.concat([d[["run_id", x]] for d in by_mode.values()]).dropna().drop_duplicates("run_id")
+            sort_vals = sort_vals.assign(_x=sort_vals[x].astype(float)).sort_values(["_x", "run_id"], kind="stable")
+            rank = {r: i for i, r in enumerate(sort_vals["run_id"])}
+            bounds = np.linspace(0, len(rank), split + 1).round().astype(int)
+            panels = list(zip(axs[r_i * split:(r_i + 1) * split, 0], bounds[:-1], bounds[1:]))
+            for mode, d in by_mode.items():
+                i = list(_RANKED_MODES).index(mode)
+                d = d[d["run_id"].isin(rank) & np.isfinite(d["_y"])]
+                pos = d["run_id"].map(rank).to_numpy()
+                colors = np.array([_color_of(spec, v) for v in _color_codes(spec, list(pd.to_numeric(d["_c"], errors="coerce")))]
+                                  if spec else [_config_color(i)] * len(d), dtype=object)
+                for ax, lo, hi in panels:
+                    m = (pos >= lo) & (pos < hi)
+                    ax.scatter(pos[m], d["_y"].to_numpy()[m], s=16, alpha=0.8, c=list(colors[m]), linewidths=0,
+                               marker=_RANKED_MARKERS[i], zorder=2 + (mode != "best"))
+                handles.setdefault(mode, []).append(f"{d['_y'].mean():.3f}")
+            for p_i, (ax, lo, hi) in enumerate(panels):
+                ticks = np.unique(np.linspace(lo, hi - 1, min(hi - lo, 25)).round().astype(int))
+                ax.set_xticks(ticks, [f"{v:.3g}" for v in sort_vals["_x"].iloc[ticks]], rotation=90, fontsize=7)
+                ax.set_xlim(lo - 1, hi)
+                if diff:
+                    ax.axhline(0, color="black", linewidth=0.8, alpha=0.6, zorder=1)
+                ax.set_ylabel(f"best − mode {_scatter_axis_label(y)}" if diff else _scatter_axis_label(y))
+                ax.set_xlabel(f"runs ranked by {_scatter_axis_label(x)} ({lo + 1}–{hi} of {len(rank)})", fontsize=8)
+                if p_i == 0:
+                    ax.set_title(key, fontsize=9)
+                ax.grid(alpha=0.25)
+        what = f"best − mode {_scatter_axis_label(y)}" if diff else _scatter_axis_label(y)
+        _suptitle(fig, _compose_title("", title, f"{what} per run, ranked by {_scatter_axis_label(x)}"
+                                                 + (f", colored by chosen {param}" if spec else "")), fontsize=10)
+        legend = [(matplotlib.lines.Line2D([], [], marker=_RANKED_MARKERS[list(_RANKED_MODES).index(m)], linestyle="",
+                                           color="gray" if spec else _config_color(list(_RANKED_MODES).index(m))),
+                   f"{f'best − {m}' if diff else m} (mean {', '.join(v)})") for m, v in handles.items()]
+        right = 1 - 1.2 / fig.get_figwidth() if spec else 1.0
+        _legend_below_axes(fig, [h for h, _ in legend], [l for _, l in legend], ncol=len(legend), fontsize=8, right=right)
+        if spec:
+            top, bottom = axs[0][0].get_position().y1, axs[-1][0].get_position().y0
+            cax = fig.add_axes([right + 0.15 / fig.get_figwidth(), bottom + 0.1 * (top - bottom),
+                                0.15 / fig.get_figwidth(), 0.8 * (top - bottom)])
+            fig.colorbar(matplotlib.cm.ScalarMappable(norm=spec["norm"], cmap=spec["cmap"]), cax=cax,
+                         label=f"chosen {param} (gray = {'n/a' if param == 'lam' else 'none'})")
         return fig
 
     @property
@@ -3076,11 +3238,11 @@ class CrossRunAnalysis:
         legend_labels = [label for label, _ in configs]
 
         if grid_by == "hd_bin":
-            all_gt_hd = [v for d in dfs.values() if not d.empty for v in d["em_gt_hd"].dropna().tolist()]
+            all_gt_hd = [v for d in dfs.values() if not d.empty for v in d["gt_hd"].dropna().tolist()]
             edges = _compute_hd_bin_edges(all_gt_hd)
             hd_bins = [label for label, _, _ in edges]
             hd_dfs = {
-                label: (d.assign(_hd_bin=d["em_gt_hd"].apply(lambda v: assign_bin(v, edges))) if not d.empty else d)
+                label: (d.assign(_hd_bin=d["gt_hd"].apply(lambda v: assign_bin(v, edges))) if not d.empty else d)
                 for label, d in dfs.items()
             }
             n = len(configs)
@@ -3356,7 +3518,7 @@ class CrossRunAnalysis:
         ignoring self._row_filters (unlike every other caller of
         _load_configs_runs) -- a row-filter only ever comes from a
         _DATA_COLUMN_AXES/_DYNAMIC_ROW_AXES agg level (e.g. "x_bin",
-        "fraction_bin", "em_gt_hd_bin"), which never narrows which dirs
+        "fraction_bin", "gt_hd_bin"), which never narrows which dirs
         match (see resolve_configs_cartesian: such a level's contribution
         goes to row_filter, not agg_flags), so every config sharing a given
         hue value AND real (flag-based) bar/col/row value already has
@@ -3364,7 +3526,7 @@ class CrossRunAnalysis:
         row-filtering them apart before pooling would otherwise multiply the
         legend's granularity (and shift its number) every time a purely
         display-oriented row-filter axis gets added to agg, e.g. adding
-        "em_gt_hd_bin"/"fraction_bin" as extra subplot col/row axes. Loading
+        "gt_hd_bin"/"fraction_bin" as extra subplot col/row axes. Loading
         raw instead means those configs just contribute identical, harmless
         duplicate means (averaging duplicates doesn't change a mean), so the
         legend score stays invariant to how many display axes agg carries --
@@ -3453,7 +3615,7 @@ class CrossRunAnalysis:
         every *real* (flag-based) bar/col/row value sharing that hue value
         (agg[0]), not just one cell -- but is invariant to any row-filter
         (_DATA_COLUMN_AXES/_DYNAMIC_ROW_AXES, e.g. "x_bin", "fraction_bin",
-        "em_gt_hd_bin") axis in agg, since those only ever split the same
+        "gt_hd_bin") axis in agg, since those only ever split the same
         underlying dirs into more display cells without changing what's
         actually being averaged -- see _metric_by_axis_value.
 
@@ -3506,6 +3668,15 @@ class CrossRunAnalysis:
             ]
             for rv in row_vals for cv in col_vals
         }
+        local_hue_vals = {
+            (rv, cv): [
+                hv for hv in hue_vals
+                if any((rv, cv, bv, hv) in by_key and not dfs[by_key[(rv, cv, bv, hv)][0]].empty
+                       for bv in local_bar_vals[(rv, cv)])
+            ]
+            for rv in row_vals for cv in col_vals
+        }
+        hide_bar_ticks = bar_vals == ["(none)"]
 
         colors = {lv: _config_color(i) for i, lv in enumerate(leg_vals)}
         color_of = {label: colors[axis_val(label, agg_idx)] for label, _ in configs}
@@ -3626,6 +3797,8 @@ class CrossRunAnalysis:
                         ax.set_xlim(-0.7, len(cell_bar_vals) - 0.3)
                         ax.set_xticks(range(len(cell_bar_vals)))
                         ax.set_xticklabels(cell_bar_vals, rotation=30, ha="right", rotation_mode="anchor", fontsize=7.5)
+                    if hide_bar_ticks:
+                        ax.set_xticks([])
                     ax.yaxis.grid(True, linestyle="--", alpha=0.4)
                     ax.set_axisbelow(True)
                     bounded = False
@@ -3641,7 +3814,8 @@ class CrossRunAnalysis:
                     interp_points = {hv: [] for hv in hue_vals}
                     for bi, bv in enumerate(cell_bar_vals):
                         pos = positions[bi]
-                        for hi, hv in enumerate(hue_vals):
+                        cell_hue_vals = local_hue_vals[(rv, cv)]
+                        for hi, hv in enumerate(cell_hue_vals):
                             entry = by_key.get((rv, cv, bv, hv))
                             if entry is None:
                                 continue
@@ -3654,9 +3828,9 @@ class CrossRunAnalysis:
                                 continue
                             if panel_col is not None:
                                 d = d[_is_true(d[panel_col])]
-                            frac = (hi - (len(hue_vals) - 1) / 2) / max(len(hue_vals), 1)
-                            x = pos * (1 + frac * _LOG_SPAN) if use_logx else bi + frac * len(hue_vals) * bar_width
-                            w = pos * (_LOG_SPAN / max(len(hue_vals), 1)) if use_logx else bar_width
+                            frac = (hi - (len(cell_hue_vals) - 1) / 2) / max(len(cell_hue_vals), 1)
+                            x = pos * (1 + frac * _LOG_SPAN) if use_logx else bi + frac * len(cell_hue_vals) * bar_width
+                            w = pos * (_LOG_SPAN / max(len(cell_hue_vals), 1)) if use_logx else bar_width
                             if self._agg_given:
                                 _assert_single_run(d)
                             cell_bounds.append(_draw_stat(ax, x, d[metric], color_of[label], w, plot_type, errorbar))
@@ -4080,17 +4254,17 @@ class CrossRunAnalysis:
     def _plot_heatmap_hd_bin(self, configs, metrics, title_suffix=""):
         """One figure per metric, one subplot per config: cells colored by
         that metric's mean over a hd_bin (columns) x fraction_bin (rows)
-        grid -- hd_bin recomputed fresh across all configs' pooled em_gt_hd
+        grid -- hd_bin recomputed fresh across all configs' pooled gt_hd
         values, same as plot's grid_by="hd_bin" bar/violin path (see
         _compute_hd_bin_edges). All of a figure's subplots share one color
         scale (min/max across every config's grid) so e.g. a dvi-on vs
         dvi-off pair of subplots is visually comparable."""
         dfs = _load_configs_runs(configs, self._row_filters, self._bin_specs, self._get_args, self._gt_hd_topologies)
-        all_gt_hd = [v for d in dfs.values() if not d.empty for v in d["em_gt_hd"].dropna().tolist()]
+        all_gt_hd = [v for d in dfs.values() if not d.empty for v in d["gt_hd"].dropna().tolist()]
         edges = _compute_hd_bin_edges(all_gt_hd)
         hd_bins = [label for label, _, _ in edges]
         hd_dfs = {
-            label: (d.assign(_hd_bin=d["em_gt_hd"].apply(lambda v: assign_bin(v, edges))) if not d.empty else d)
+            label: (d.assign(_hd_bin=d["gt_hd"].apply(lambda v: assign_bin(v, edges))) if not d.empty else d)
             for label, d in dfs.items()
         }
         n_configs = len(configs)
@@ -4135,7 +4309,7 @@ class CrossRunAnalysis:
                                      color=color, fontsize=6.5)
             metric_part = metric if len(metrics) > 1 else ""
             _suptitle(fig, _compose_title(title_suffix, metric_part, "by HD bin x alt proportion"), fontsize=11, y=1.0)
-            fig.text(0.5, 0.01, "HD bin (em_gt_hd)", ha="center", fontsize=8.5)
+            fig.text(0.5, 0.01, "HD bin (gt_hd)", ha="center", fontsize=8.5)
             fig.text(0.005, 0.5, "alt proportion", va="center", rotation="vertical", fontsize=8.5)
             fig.colorbar(mesh, ax=axes[0].tolist(), label=metric, fraction=0.05, pad=0.02)
             fig.subplots_adjust(left=0.09, bottom=0.28, right=0.9, top=0.85, wspace=0.15)
@@ -4149,7 +4323,7 @@ OUT_RUN_ID_COLUMNS = ["report_path", "config", "mode", "window", "step"]
 
 _OUT_RUN_METRIC_KEYS = {
     "tpr": "tpr", "fpr": "fpr", "precision": "precision", "f1": "f1", "accuracy": "accuracy",
-    "roc_auc": "auc", "em_hd": "em_hd", "em_gt_hd": "em_gt_hd", "bic": "bic",
+    "roc_auc": "auc", "em_hd": "em_hd", "gt_hd": "gt_hd", "bic": "bic",
     "log_likelihood": "log_likelihood", "n_windows": "n_windows", "branch_length": "branch_length",
     **{f"{prefix}_transition_{move}": f"{key}_{move}"
        for prefix, key in (("fitted", "transition"), ("gt", "gt_transition"), ("viterbi", "viterbi_transition"))
@@ -5468,6 +5642,8 @@ def _combo_label_part(flag, requirement):
         return f"s{frac:g}"
     if flag in ("-w", "-s"):
         return f"{_strip_flag(flag)}{_format_param_value(_typed_value(flag, requirement))}"
+    if _FLAG_TO_DEST.get(flag) == "pareto":
+        return f"pareto-{requirement}"
     return str(requirement)
 
 
@@ -5482,6 +5658,8 @@ def _implicit_flag_part(flag, recorded):
         return _strip_flag(flag)
     if value is None or value is False or value == _PARSER._option_string_actions[flag].default:
         return None
+    if dest == "pareto":
+        return f"pareto-{value}"
     return _tuple_member_label(flag, value)
 
 
@@ -5874,7 +6052,7 @@ def _param_summary_lines(dirs):
         values = {r.get(dest) for r in recorded}
         if len(values) <= 1:
             continue
-        if is_store_true:
+        if is_store_true and is_store_true != "optional":
             lines.append(_strip_flag(flag))
         else:
             label = _PARAM_LABELS.get(dest, dest.replace("_", " "))
@@ -5944,7 +6122,7 @@ def _load_raw_config_df(dirs, get_args, bin_specs=None, columns=None):
     applied. get_args: run_dir -> args.json dict (pass a CrossRunAnalysis
     instance's self._get_args to reuse its cache). Used directly by
     _metric_by_axis_value, which needs a config's full underlying data
-    regardless of any row-filter (x_bin, fraction_bin, em_gt_hd_bin, ...)
+    regardless of any row-filter (x_bin, fraction_bin, gt_hd_bin, ...)
     agg axis -- otherwise the legend score it computes would shift just
     because a display-only row-filter axis was added to agg, splitting the
     same underlying dirs into more, smaller row-filtered buckets that then
@@ -5992,10 +6170,66 @@ def _load_raw_config_df(dirs, get_args, bin_specs=None, columns=None):
     return _drop_hidden_admixture(df)
 
 
-_SCATTER_COLUMN_ALIASES = {"bl": "branch_length_cu"}
+_SCATTER_COLUMN_ALIASES = {"bl": "branch_length_cu", "outlier": "anomaly_fraction"}
+_RANKED_MODES = {"pareto": True, "pareto-em": "em", "pareto-transition": "transition", "pareto-hmm": "hmm", "best": True}
+_PARETO_TSV_METRICS = {"f1": "F1", "roc_auc": "ROC-AUC", "tpr": "TPR", "fpr": "FPR", "precision": "Precision", "accuracy": "Accuracy"}
+
+
+_RANKED_MARKERS = "o^sDv"
+_RANKED_COLOR_PARAMS = {"--rho": "rho", "--beta": "beta", "--lam": "lam", "emission_lambda": "lam", "lambda": "lam"}
+_RE_CHOSEN_CONFIG = re.compile(r"^Pareto-(?:EM|transition|HMM) config: (.*?) \((?:.*)score ")
+
+
+@functools.lru_cache(maxsize=None)
+def _chosen_pareto_config(source_dir, source_leaf, pattern, report_path, mode):
+    if mode == "pareto":
+        t = _read_pareto_tsv(str(Path(source_dir).parent / "reports" / source_leaf / f"{pattern}_pareto.tsv"))
+        if t is None:
+            return None
+        hit = t[t["report"] == report_path]
+        return (hit if len(hit) else t.sort_values("score", ascending=False))["config"].iloc[0]
+    if not os.path.exists(report_path):
+        return None
+    with open(report_path) as f:
+        for line in f:
+            m = _RE_CHOSEN_CONFIG.match(line.strip())
+            if m:
+                return m.group(1)
+    return None
+
+
+def _config_param(label, param):
+    if label is None:
+        return np.nan
+    toks = label.split()
+    val = lambda flag: toks[toks.index(flag) + 1] if flag in toks[:-1] else None
+    if param == "lam":
+        return "n/a" if val("--ap") != "repulsion" else val("--lam") or "1"
+    return val(f"--{param}") or "none"
+
+
+@functools.lru_cache(maxsize=None)
+def _read_pareto_tsv(path):
+    return pd.read_csv(path, sep="\t") if os.path.exists(path) else None
+
+
+def _best_pareto_rows(df, metric):
+    col = _PARETO_TSV_METRICS.get(metric)
+    if col is None:
+        raise ValueError(f"best: {metric!r} not in <pattern>_pareto.tsv (takes {sorted(_PARETO_TSV_METRICS)})")
+
+    def best(row):
+        t = _read_pareto_tsv(str(Path(row["_source_dir"]).parent / "reports" / row["source_leaf"] / f"{row['pattern']}_pareto.tsv"))
+        if t is None or t[col].isna().all():
+            return np.nan
+        return t[col].min() if metric == "fpr" else t[col].max()
+
+    return df.assign(**{metric: df.apply(best, axis=1)})
 _SCATTER_COLUMN_LABELS = {"alt_prop_gt": "ground-truth outlier proportion", "alt_prop_pred": "predicted outlier proportion",
-                          "roc_auc": "ROC-AUC", "f1": "F1", "alt_gt_hd": "em_gt_hd (ABBA,BABA)",
-                          "dominant_gt_hd": "em_gt_hd (AABB)"}
+                          "viterbi_null_frac": "Viterbi null window fraction", "--rho": "rho",
+                          "roc_auc": "ROC-AUC", "f1": "F1", "alt_gt_hd": "gt_hd (ABBA,BABA)",
+                          "dominant_gt_hd": "gt_hd (AABB)",
+                          "null_accuracy": "all-Null accuracy"}
 
 
 def _scatter_axis_label(col, gt_hd_topologies=None):
@@ -6003,8 +6237,8 @@ def _scatter_axis_label(col, gt_hd_topologies=None):
         return "branch length (CU)"
     if col in _SCATTER_COLUMN_LABELS:
         return _SCATTER_COLUMN_LABELS[col]
-    if col == "em_gt_hd" and gt_hd_topologies:
-        return f"em_gt_hd ({','.join(gt_hd_topologies)})"
+    if col == "gt_hd" and gt_hd_topologies:
+        return f"gt_hd ({','.join(gt_hd_topologies)})"
     return col
 
 
@@ -6052,8 +6286,8 @@ def _gt_moments(row, get_args):
     return _gt_moments_columns(row, "null"), _gt_moments_columns(row, "alt")
 
 
-def _em_gt_hd_subset(df, topologies, get_args, col="em_gt_hd"):
-    """em_gt_hd with every topology outside `topologies` made identical in
+def _gt_hd_subset(df, topologies, get_args, col="gt_hd"):
+    """gt_hd with every topology outside `topologies` made identical in
     Null and Outlier (mean, variance and covariances set to the Null/Outlier
     average), so only the listed topologies separate the two states."""
     fixed = [i for i, t in enumerate(TOPOLOGY_NAMES) if t not in topologies]
@@ -6082,7 +6316,7 @@ _TOPOLOGY_GT_HD_COLUMNS = {"alt_gt_hd": ("ABBA", "BABA"), "dominant_gt_hd": ("AA
 
 def _topology_gt_hd(df, get_args):
     for col, topologies in _TOPOLOGY_GT_HD_COLUMNS.items():
-        df = _em_gt_hd_subset(df, topologies, get_args, col)
+        df = _gt_hd_subset(df, topologies, get_args, col)
     return df
 
 
@@ -6105,7 +6339,7 @@ def _load_configs_runs(configs, row_filters=None, bin_specs=None, get_args=None,
     for label, dirs in configs:
         df = _load_raw_config_df(dirs, get_args, bin_specs)
         if gt_hd_topologies:
-            df = _em_gt_hd_subset(df, gt_hd_topologies, get_args)
+            df = _gt_hd_subset(df, gt_hd_topologies, get_args)
         row_filter = (row_filters or {}).get(label)
         if row_filter and not df.empty:
             for col, value in row_filter.items():

@@ -215,6 +215,13 @@ def build_parser(input_file=True):
         help="Forwarded to phlag's --floor-fix/--no-floor-fix (default: on).",
     )
     parser.add_argument(
+        "--eig-floor",
+        dest="eig_floor",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Forwarded to phlag's --eig-floor/--no-eig-floor (repulsion only; default: on).",
+    )
+    parser.add_argument(
         "--no-floor",
         dest="no_floor",
         action="store_true",
@@ -428,6 +435,7 @@ def main(argv=None):
     if args.double_variance_init:
         phlag_extra_args += ["--double-variance-init"]
     phlag_extra_args += ["--floor-fix" if args.floor_fix else "--no-floor-fix"]
+    phlag_extra_args += ["--eig-floor" if args.eig_floor else "--no-eig-floor"]
     if args.no_floor:
         phlag_extra_args += ["--no-floor"]
     if args.null_majority is not None:

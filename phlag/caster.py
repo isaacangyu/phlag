@@ -139,6 +139,22 @@ from .utils import SIGNAL_MODES, ALL_NULL_SEGMENT, ALL_NULL_PATTERN, SHUFFLE_NUL
 VARIANT_MARKERS = ("site", *SIGNAL_MODES, "ilr", "normalize", "norm-eps", "exp-minus", ALL_NULL_SEGMENT, SHUFFLE_NULL_SEGMENT)
 
 
+def add_subdivision_xticks(ax):
+    from matplotlib.ticker import MultipleLocator
+    major = ax.get_xticks()
+    if len(major) < 2:
+        return
+    step = float(major[1] - major[0])
+    ax.xaxis.set_major_locator(MultipleLocator(step))
+    ax.xaxis.set_minor_locator(MultipleLocator(step / 4))
+    ax.tick_params(axis='x', which='major', bottom=True, length=6, width=1)
+    ax.tick_params(axis='x', which='minor', bottom=True, length=2, width=0.6)
+    sec = ax.secondary_xaxis('bottom')
+    sec.xaxis.set_major_locator(MultipleLocator(step / 2))
+    sec.tick_params(axis='x', which='major', length=4, width=0.8, labelbottom=False)
+    sec.spines['bottom'].set_visible(False)
+
+
 def signal_of_path(path):
     for p in pathlib.Path(path).parts:
         if p in SIGNAL_MODES:
@@ -565,6 +581,18 @@ def is_plot_only_argv(raw_argv):
     return saw_plot_flag
 
 
+def exit_if_compressed_fasta(fasta_path):
+    from .utils import resolve_locus_spec
+    fasta_path = pathlib.Path(fasta_path)
+    zst = fasta_path.with_name(fasta_path.name + ".zst")
+    if not zst.is_file():
+        zst = resolve_locus_spec(fasta_path, exts=(".fa.zst",))
+    if zst is not None and zst.is_file():
+        name = zst.with_suffix("")
+        sys.exit(f"Warning: FASTA '{name}' not found, but '{zst}' exists. Decompress it first:\n"
+                 f"  zstd -dc --long=31 {zst} > {name}")
+
+
 def copy_quartet_counts_if_missing(src_dir, dst_dir):
     """
     Propagates a sibling quartet_counts.tsv (dstar.cpp/caster-site.cpp's
@@ -607,12 +635,11 @@ def missing_plots(plots, out_dir):
 
 
 class CasterPlotter:
-    def __init__(self, scores_file, distribution='gaussian', data_dir=None, plot_scores=True, plot_dist=False, plot_correlation=False, plot_topology_pairs=False, plot_quartet_counts=False, plot_sums=False, plot_ecdf=False, plot_qq=(), locus_pattern=None, predicted_intervals=None):
+    def __init__(self, scores_file, distribution='gaussian', data_dir=None, plot_scores=True, plot_dist=False, plot_correlation=False, plot_topology_pairs=False, plot_quartet_counts=False, plot_sums=False, plot_ecdf=False, plot_qq=(), locus_pattern=None):
         self.scores_file = scores_file
         self.distribution = distribution
         self.data_dir = data_dir if data_dir is not None else str(pathlib.Path(scores_file).parent)
         self.locus_pattern = locus_pattern
-        self.predicted_intervals = predicted_intervals
 
         os.makedirs(self.data_dir, exist_ok=True)
 
@@ -635,7 +662,7 @@ class CasterPlotter:
             mode, _, _, is_site, is_zscale, is_ilr, is_normalize, _ = ws
             source = "site" if (mode == "c" and is_site) else ("pair" if mode == "c" else "dstar")
             transform_bits = [b for b, on in (("zscaled", is_zscale), ("ilr", is_ilr), ("normalized", is_normalize), ("exp-minus", "exp-minus" in pathlib.Path(scores_file).parts), (signal_of_path(scores_file), bool(signal_of_path(scores_file)))) if on]
-            tag_parts = [source] + (transform_bits or ["raw"])
+            tag_parts = [source] + (transform_bits or ["raw"]) + [s for s in (ALL_NULL_SEGMENT, SHUFFLE_NULL_SEGMENT) if s in pathlib.Path(scores_file).parts]
         else:
             # Path doesn't encode a recognizable size-dir segment (e.g. a
             # custom -o destination) -- q1/q2/q3 presence still identifies
@@ -645,6 +672,10 @@ class CasterPlotter:
             source = "pair" if has_q123 else None
             tag_parts = [source] if source else []
         self.data_tag = ", ".join(tag_parts) if tag_parts else None
+        from .utils import all_null_title
+        self.all_null_title = all_null_title(scores_file)
+        if self.all_null_title:
+            self.gene_name, self.data_tag = self.all_null_title, None
 
         if self.df is not None:
             self.topo_colors = {
@@ -695,6 +726,8 @@ class CasterPlotter:
         path/filename otherwise (a bare scores.tsv invocation, or the
         canonical --bench tree, which still encodes it there).
         """
+        if self.all_null_title:
+            return None
         if self.locus_pattern:
             return self.locus_pattern
         full_path_str = str(self.scores_file)
@@ -709,6 +742,8 @@ class CasterPlotter:
         marks the same regions the same way. No-op if no ground-truth
         pattern is resolvable.
         """
+        if self.locus_pattern is False:
+            return
         pattern_str = self._ground_truth_pattern()
         if not pattern_str:
             return
@@ -748,22 +783,6 @@ class CasterPlotter:
 
                 curr_pos_bp = end_pos
             ax.axvline(x=curr_pos_bp, color='gray', linestyle='--', alpha=0.7, linewidth=1.2)
-
-    def _shade_predicted_intervals(self, ax):
-        """
-        Overlays phlag's own Viterbi-predicted Alt regions in yellow, same
-        axvspan style as _shade_locus_pattern's ground-truth shading -- set
-        by Phlag re-opening an already-plotted scatter.png (see
-        Phlag.compute_output) so agreement with the ground truth reads as
-        blended red+yellow, disagreement as pure red or pure yellow.
-        """
-        if not self.predicted_intervals:
-            return
-        shaded = False
-        for start_pos, end_pos in self.predicted_intervals:
-            lbl = 'Predicted Alt' if not shaded else None
-            ax.axvspan(start_pos, end_pos, color='#F4D03F', alpha=0.18, label=lbl)
-            shaded = True
 
     @staticmethod
     def _needs_log_scale(values, ratio_threshold=100.0):
@@ -890,9 +909,9 @@ class CasterPlotter:
 
         # Draw vertical split lines and shade alt regions if a ground truth pattern is known
         self._shade_locus_pattern(plt.gca())
-        self._shade_predicted_intervals(plt.gca())
 
-        title = f'Genomic Topology Profile: {self.gene_name}'
+        pattern = not self.all_null_title and self.locus_pattern is not False and self._ground_truth_pattern()
+        title = f'{pattern}: {self.gene_name}' if pattern else self.gene_name
         if self.data_tag:
             title += f' ({self.data_tag})'
         plt.title(title, fontsize=13, fontweight='bold', pad=10)
@@ -900,6 +919,7 @@ class CasterPlotter:
         plt.ylabel('Topology Score Value', fontsize=11, labelpad=8)
         plt.legend(loc='upper right', framealpha=0.9)
         plt.tight_layout()
+        add_subdivision_xticks(plt.gca())
 
         output_dir = self.data_dir
         os.makedirs(output_dir, exist_ok=True)
@@ -1695,7 +1715,7 @@ def write_ground_truth_stats(scores_file, output_dir, locus_pattern=None, dist_t
     topology dimensions, ABBA/BABA/AABB order, plus each label's per-topology
     Fisher-Pearson skewness -- scipy.stats.skew, bias=True, i.e. g1 =
     m3/m2^1.5 -- as "<label>Skewness") next to scores_file, so
-    downstream ground-truth-divergence consumers (phlag.py's em_gt_hd) can
+    downstream ground-truth-divergence consumers (phlag.py's gt_hd) can
     read the joint mean/covariance directly instead of re-loading and
     re-splitting scores_file themselves every time.
 
@@ -2676,6 +2696,8 @@ def main(argv=None):
             print(f"[caster] Resolved locus spec '{args.fasta_file}' -> '{spec_fasta}'")
             null_node = args.fasta_file.parts[1] if args.fasta_file.parts[0] == NULL_SIM_CATEGORY else None
             args.fasta_file = spec_fasta
+        else:
+            exit_if_compressed_fasta(args.fasta_file)
 
     # Regenerate mode: a scores.tsv (or chunk_scores.tsv) path was passed
     # instead of a FASTA. Recover the source FASTA from its 'file' column
@@ -2701,6 +2723,7 @@ def main(argv=None):
                     source_fasta = candidate
                     break
         if not source_fasta.exists():
+            exit_if_compressed_fasta(source_fasta)
             sys.exit(f"Error: Source FASTA '{source_fasta}' (recovered from '{regen_output_path}') no longer exists.")
 
         # An explicit -w/-s on this invocation (including each leg of the
@@ -2802,6 +2825,8 @@ def main(argv=None):
     if args.output_file and not args.bench:
         final_output_path = args.output_file
     plot_data_dir = final_output_path.parent
+    from .utils import write_null_order
+    write_null_order(args.fasta_file, plot_data_dir)
 
     def _write_stats_and_plots():
         write_ground_truth_stats(
@@ -2931,6 +2956,7 @@ def main(argv=None):
             return final_output_path
 
     if not args.fasta_file.exists():
+        exit_if_compressed_fasta(args.fasta_file)
         sys.exit(f"Error: FASTA file not found at '{args.fasta_file}'")
     if args.left < 0:
         sys.exit(f"Error: Left index must be >= 0, got {args.left}")

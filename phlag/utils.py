@@ -152,6 +152,7 @@ def parse_pattern_string(pattern_str, block_size_bp=500000, total_span=None):
     return blocks, anomaly_intervals, curr_pos
 
 GT_STATS_FILENAME = "gt_stats.txt"
+NULL_ORDER_FILENAME = "null_order.txt"
 STATE_LABELS = {"Null": "Null", "Alt": "Outlier", "Overall": "Overall"}
 _GT_STATS_KEYS = {"Outlier": "Alt"}
 
@@ -208,6 +209,47 @@ def gaussian_hellinger2_nd(mu1, Sigma1, mu2, Sigma2, eps=1e-6):
     quad = diff @ np.linalg.solve(Sigma_avg, diff)
     bc = np.exp(log_coef - 0.125 * quad)
     return float(max(1.0 - bc, 0.0))
+
+def gaussian_hellinger2_batch(mu1, Sigma1, mu2, Sigma2, eps=1e-6):
+    import numpy as np
+    d = mu1.shape[-1]
+    I = eps * np.eye(d)
+    Sigma_avg = 0.5 * (Sigma1 + Sigma2) + I
+    diff = mu1 - mu2
+    _, logdet1 = np.linalg.slogdet(Sigma1 + I)
+    _, logdet2 = np.linalg.slogdet(Sigma2 + I)
+    _, logdet_avg = np.linalg.slogdet(Sigma_avg)
+    quad = np.einsum("...i,...i->...", diff, np.linalg.solve(Sigma_avg, diff[..., None])[..., 0])
+    bc = np.exp(0.25 * logdet1 + 0.25 * logdet2 - 0.5 * logdet_avg - 0.125 * quad)
+    return np.clip(1.0 - bc, 0.0, None)
+
+
+def bootstrap_substring_pvalues(Y, labels, proportions, reps_per_window=100, seed=0, chunk=200_000):
+    import numpy as np
+    Y = np.asarray(Y, dtype=np.float64)
+    out = Y[np.asarray(labels) == 1]
+    n, d = Y.shape
+    if len(out) < 2:
+        return {f: np.nan for f in proportions}
+    mu_o, cov_o = out.mean(0), np.cov(out, rowvar=False).reshape(d, d)
+    S1 = np.concatenate([np.zeros((1, d)), np.cumsum(Y, axis=0)])
+    S2 = np.concatenate([np.zeros((1, d, d)), np.cumsum(Y[:, :, None] * Y[:, None, :], axis=0)])
+    rng = np.random.default_rng(seed)
+    n_reps = reps_per_window * n
+    pvals = {}
+    for f in proportions:
+        L = int(round(f * n))
+        if L < 2 or L > n:
+            pvals[f] = np.nan
+            continue
+        total = 0.0
+        for lo in range(0, n_reps, chunk):
+            starts = rng.integers(0, n - L + 1, size=min(chunk, n_reps - lo))
+            mu = (S1[starts + L] - S1[starts]) / L
+            cov = (S2[starts + L] - S2[starts] - L * mu[:, :, None] * mu[:, None, :]) / (L - 1)
+            total += float(np.sum(gaussian_hellinger2_batch(mu, cov, mu_o, cov_o)))
+        pvals[f] = total / n_reps
+    return pvals
 
 def mardia_skewness(X):
     import numpy as np
@@ -463,7 +505,7 @@ def collect_gt_stats(root_dir, variant_markers=("site", "ilr", "normalize")):
     Null/Alt/Overall means, covariances, Fisher-Pearson skewness
     (as "<region>_skew_<topo>"), and within-window mean/variance (as
     "<region>_within_mean_<topo>"/"<region>_within_var_<topo>"), plus the ground-truth
-    Hellinger2 as "em_gt_hd" -- the same value phlag.py's em_gt_hd header
+    Hellinger2 as "gt_hd" -- the same value phlag.py's gt_hd header
     line prefers (see read_gt_stats_file). This is the single place
     callers like bench/caster.ipynb should read caster-side ground-truth
     stats from, rather than recomputing them or reading them back out of
@@ -513,7 +555,7 @@ def collect_gt_stats(root_dir, variant_markers=("site", "ilr", "normalize")):
                 for topo, v in zip(("ABBA", "BABA", "AABB"), stats[f"{region}WithinVariance"]):
                     row[f"{region.lower()}_within_var_{topo}"] = v
         if "Hellinger2" in stats:
-            row["em_gt_hd"] = stats["Hellinger2"]
+            row["gt_hd"] = stats["Hellinger2"]
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -551,7 +593,7 @@ def get_short_sim_name(sim_name):
 
 _NODE_NAME_PATH_MODIFIERS = {
     "site", "snr-max", "snr-avg", "signal-max", "signal-avg", "ilr", "normalize", "norm-eps", "exp-minus", "all-null", "shuffle-null", "gaussian", "gmm",
-    "var2x", "repulsion", "annealing", "floor-fix", "no-floor", "null-majority", "no-null-majority",
+    "var2x", "repulsion", "annealing", "floor-fix", "eig-floor", "no-floor", "null-majority", "no-null-majority",
 }
 _NODE_NAME_WINDOW_RE = re.compile(r'^[wc]\d+[kKmM]?_s\d+[kKmM]?(_z)?$')
 _NODE_NAME_RHO_BETA_RE = re.compile(r'^rho[-\d.eE+]+_beta(prime)?[-\d.eE+]+$')
@@ -721,6 +763,7 @@ SIM_CATEGORY_PAIRS = {
 PHLAG_SEGMENT_DEFAULTS = {
     "double_variance_init": False,
     "floor_fix": False,
+    "eig_floor": False,
     "no_floor": False,
     "alt_emission_parameterization": "free",
     "annealing": False,
@@ -761,6 +804,27 @@ def shuffle_null_fasta(fasta, shuffle=None):
     if shuffle is None:
         shuffle = not is_inc
     return (base, True) if shuffle else (inc, False)
+
+
+def write_null_order(fasta, out_dir):
+    import pathlib
+    p = pathlib.Path(fasta)
+    ext = next((e for e in FASTA_EXTS if p.name.endswith(e)), None)
+    if ext is None:
+        return None
+    stem = p.name[:-len(ext)]
+    is_inc = stem.endswith(INC_SUFFIX)
+    src = p.with_name((stem[:-len(INC_SUFFIX)] if is_inc else stem) + ".null_order")
+    if not src.is_file():
+        return None
+    order = src.read_text().strip()
+    if is_inc:
+        order = "".join(f"n{i}" for i in sorted(int(n) for n in re.findall(r'n(\d+)', order)))
+    dst = pathlib.Path(out_dir) / NULL_ORDER_FILENAME
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.is_file() or dst.read_text().strip() != order:
+        dst.write_text(order + "\n")
+    return dst
 TOPOLOGIES_HELP = ("Fit Null/Outlier Gaussians on only these score columns, e.g. "
                    "'--topologies ABBA AABB' or 'ABBA,AABB' (default: all of ABBA BABA AABB). "
                    "Or one 1D per-window signal (--site only): snr-max = mean(d_max)/std(d_max), "
@@ -986,6 +1050,16 @@ def convert_pattern_to_interval(pattern_str):
 
     return s
 
+def locus_dir(path):
+    import re
+    import pathlib
+    path = pathlib.Path(path)
+    variant_segments = {"site", *SIGNAL_MODES, "ilr", "normalize", "norm-eps", "exp-minus", ALL_NULL_SEGMENT, SHUFFLE_NULL_SEGMENT}
+    while path.name in variant_segments or re.fullmatch(r'[cw]\d+[km]?_s\d+[km]?\w*', path.name):
+        path = path.parent
+    return path
+
+
 def get_locus_description(file_path):
     """
     Extracts a full locus description (branch, params, change/pattern, category, window/step size)
@@ -998,7 +1072,7 @@ def get_locus_description(file_path):
     import pathlib
 
     file_path = pathlib.Path(file_path)
-    parts = file_path.parts
+    parts = locus_dir(file_path.parent).parts + (file_path.name,)
 
     w_s_part = None
     cat_part = None
@@ -1006,6 +1080,8 @@ def get_locus_description(file_path):
     pattern_stem = None
 
     for idx, p in enumerate(parts):
+        if re.fullmatch(r'c\d+[km]?_s\d+[km]?\w*', p):
+            continue
         if re.match(r'w\w+_s\w+', p):
             w_s_part = p
         elif p in ['admixture', '10X', 'recombination']:
@@ -1320,7 +1396,7 @@ def resolve_input_file(path_input, default_subdirs=None, default_exts=None):
     return path_obj
 
 
-def resolve_locus_spec(spec):
+def resolve_locus_spec(spec, exts=None):
     """
     Resolves a '<category>/<sub>/<node>/<pattern>' locus spec (e.g.
     'recombination/down/N564/37-62') to that simulation's concat FASTA,
@@ -1330,12 +1406,13 @@ def resolve_locus_spec(spec):
     that shape or no matching FASTA exists.
     """
     import pathlib
+    exts = FASTA_EXTS if exts is None else exts
     parts = pathlib.PurePath(str(spec)).parts
     if len(parts) == 3 and parts[0] == NULL_SIM_CATEGORY:
         if null_sim_mapping(parts[1]) is None:
             return None
         for d in _sim_roots():
-            for ext in FASTA_EXTS:
+            for ext in exts:
                 cand = d / NULL_SIM_CATEGORY / "concat" / f"{parts[2]}{ext}"
                 if cand.is_file():
                     return cand.resolve()
@@ -1344,7 +1421,7 @@ def resolve_locus_spec(spec):
         return None
     cat, sub, node, pattern = parts
     for d in _locus_node_dirs(cat, sub, node):
-        for ext in FASTA_EXTS:
+        for ext in exts:
             cand = d / "concat" / f"{pattern}{ext}"
             if cand.is_file():
                 return cand.resolve()
@@ -1372,6 +1449,35 @@ def null_sim_mapping(node):
             if mappings:
                 return mappings[0].resolve()
     return None
+
+
+def all_null_order(scores_path):
+    import pathlib
+    src = pathlib.Path(scores_path)
+    local = src.parent / NULL_ORDER_FILENAME
+    if local.is_file():
+        return local.read_text().strip()
+    node = get_simulation_node_name(src)
+    mapping = null_sim_mapping(node) if node else None
+    if mapping is None:
+        return None
+    null_order = mapping.parent / "concat" / f"{clean_locus_name(locus_dir(src.parent).name)}.null_order"
+    if not null_order.is_file():
+        return None
+    order = null_order.read_text().strip()
+    if SHUFFLE_NULL_SEGMENT in src.parts:
+        return order
+    return "".join(f"n{i}" for i in sorted(int(n) for n in re.findall(r'n(\d+)', order)))
+
+
+def all_null_title(scores_path):
+    import pathlib
+    src = pathlib.Path(scores_path)
+    if ALL_NULL_SEGMENT not in src.parts:
+        return None
+    order = all_null_order(src)
+    pattern = locus_dir(src.parent).name
+    return f"Null order {order} | Anomaly pattern {pattern}" if order else f"Anomaly pattern {pattern}"
 
 
 def _is_ordered_null_stem(stem):

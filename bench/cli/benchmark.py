@@ -154,7 +154,7 @@ FRACTION_BIN_EDGES = [
 FRACTION_BINS = [label for label, _, _ in FRACTION_BIN_EDGES]
 
 # hd-by-alt-proportion heatmap bin count -- edges are computed per-run from
-# the actual observed em_gt_hd min/max (see BenchmarkStats._compute_hd_bins),
+# the actual observed gt_hd min/max (see BenchmarkStats._compute_hd_bins),
 # not fixed over [0, 1], so a run whose separation values cluster in a narrow
 # sub-range still gets visually spread across all 6 rows instead of piling
 # into one or two.
@@ -210,7 +210,7 @@ _RE_EM_DIVERGENCE_LEGACY = re.compile(
     r'^EM divergence \(Bhattacharyya\):\s*([-\d.eE+]+)\s*$'
 )
 _RE_GT_EM_DIVERGENCE = re.compile(
-    r'^em_gt_hd:\s*([-\d.eE+]+)\s*$'
+    r'^(?:em_)?gt_hd:\s*([-\d.eE+]+)\s*$'
 )
 _RE_GT_EM_DIVERGENCE_LEGACY_HD_LABEL = re.compile(
     r'^Ground truth EM divergence \(Hellinger\^2\):\s*([-\d.eE+]+)\s*$'
@@ -339,8 +339,8 @@ def parse_report(report_path):
         "fitted_null_mean": None, "fitted_null_cov": None,
         "fitted_alt_mean": None, "fitted_alt_cov": None,
         "em_hd": None,
-        "em_gt_hd": None,
-        "em_gt_hd_is_joint": False,
+        "gt_hd": None,
+        "gt_hd_is_joint": False,
         "topology_hd": {},
         "transition_null_to_null": None, "transition_null_to_alt": None,
         "transition_alt_to_null": None, "transition_alt_to_alt": None,
@@ -371,8 +371,8 @@ def parse_report(report_path):
                 if m.group(1) != "-":
                     parsed["em_hd"] = float(m.group(1))
                 if m.group(2) != "-":
-                    parsed["em_gt_hd"] = float(m.group(2))
-                    parsed["em_gt_hd_is_joint"] = True
+                    parsed["gt_hd"] = float(m.group(2))
+                    parsed["gt_hd_is_joint"] = True
                 continue
 
             if _RE_STATE_PATH.match(line):
@@ -480,13 +480,13 @@ def parse_report(report_path):
 
             m = _RE_GT_EM_DIVERGENCE.match(line) or _RE_GT_EM_DIVERGENCE_LEGACY_HD_LABEL.match(line)
             if m:
-                parsed["em_gt_hd"] = float(m.group(1))
-                parsed["em_gt_hd_is_joint"] = True
+                parsed["gt_hd"] = float(m.group(1))
+                parsed["gt_hd_is_joint"] = True
                 continue
 
             m = _RE_GT_EM_DIVERGENCE_LEGACY_HELLINGER.match(line) or _RE_GT_EM_DIVERGENCE_LEGACY.match(line)
             if m:
-                parsed["em_gt_hd"] = float(m.group(1))
+                parsed["gt_hd"] = float(m.group(1))
                 continue
 
             m = _RE_CLIP_ACTIVATIONS.match(line)
@@ -573,9 +573,9 @@ def parse_report(report_path):
     if parsed["auc"] is None and parsed["tpr"] is not None and parsed["fpr"] is not None:
         parsed["auc"] = (parsed["tpr"] + (1.0 - parsed["fpr"])) / 2.0
 
-    # em_gt_hd: trust the header line when it's the current joint (all-
-    # topologies-at-once, full-covariance) convention -- em_gt_hd_is_joint is
-    # only set by the em_hd:/em_gt_hd: or legacy "(Hellinger^2)"-labeled
+    # gt_hd: trust the header line when it's the current joint (all-
+    # topologies-at-once, full-covariance) convention -- gt_hd_is_joint is
+    # only set by the em_hd:/gt_hd: or legacy "(Hellinger^2)"-labeled
     # regex, both of which are now guaranteed joint (see phlag.py's
     # compute_output). Only fall back to recomputing from the per-topology
     # GroundTruth mean/std -- a marginals-only average that ignores
@@ -584,7 +584,7 @@ def parse_report(report_path):
     # a genuinely legacy Bhattacharyya/plain-Hellinger-labeled line, which
     # predates the joint-vs-marginal distinction and can't be trusted either
     # way).
-    if not parsed["em_gt_hd_is_joint"] and parsed["ground_truth_stats"]:
+    if not parsed["gt_hd_is_joint"] and parsed["ground_truth_stats"]:
         topologies = sorted({topo for (topo, _state, _stat) in parsed["ground_truth_stats"]})
         distances = []
         for topo in topologies:
@@ -597,7 +597,7 @@ def parse_report(report_path):
                 continue
             distances.append(gaussian_hellinger2_distance_1d(mu_null, std_null ** 2, mu_alt, std_alt ** 2))
         if distances:
-            parsed["em_gt_hd"] = sum(distances) / len(distances)
+            parsed["gt_hd"] = sum(distances) / len(distances)
 
     # em_hd: same reasoning -- if this report still carries the "Null/Alt
     # fitted mean/covariance" bookkeeping block, recompute straight from it
@@ -716,7 +716,7 @@ class RunRecord:
     null_kl_agg: Optional[float] = None
     alt_kl_agg: Optional[float] = None
     em_hd: Optional[float] = None
-    em_gt_hd: Optional[float] = None
+    gt_hd: Optional[float] = None
     null_mean_norm: Optional[float] = None
     null_cov_norm: Optional[float] = None
     null_mean_ABBA: Optional[float] = None
@@ -1031,7 +1031,7 @@ class BenchmarkStats:
         self.hd_bins = []
 
 
-    def collect(self, base_override=None):
+    def collect(self, base_override=None, report_map=None):
         """
         Populates ``self.runs`` with one RunRecord per report.tsv found under the
         expected output directory of a categorized source simulation, restricted to
@@ -1108,6 +1108,10 @@ class BenchmarkStats:
 
             for report_path in report_paths:
                 pattern = pattern_of(report_path)
+                if report_map is not None:
+                    report_path = report_map(report_path)
+                    if report_path is None:
+                        continue
                 self.runs.append(
                     self._build_record(report_path, leaf_dir.name, rel_leaf, category, subcategory, column, pattern)
                 )
@@ -1159,7 +1163,7 @@ class BenchmarkStats:
             record.alt_kl_agg = sum(alt_vals) / len(alt_vals) if alt_vals else None
 
         record.em_hd = parsed["em_hd"]
-        record.em_gt_hd = parsed["em_gt_hd"]
+        record.gt_hd = parsed["gt_hd"]
 
         # Global mean/covariance norms (Null, Alt, Overall/pooled), plus the
         # raw per-topology mean vector itself (ABBA/BABA/AABB, matching
@@ -1290,15 +1294,15 @@ class BenchmarkStats:
 
     def _compute_hd_bins(self):
         """
-        Builds HD_NUM_BINS equal-width bins spanning the observed em_gt_hd
+        Builds HD_NUM_BINS equal-width bins spanning the observed gt_hd
         range across self.runs, rounded to 3 decimals at the ends -- unlike
         the old fixed-[0, 1] version, this keeps the hd-by-alt-proportion
         heatmap's rows meaningful when every run's separation clusters in a
         narrow sub-range instead of spanning the whole theoretical range.
         Sets self.hd_bin_edges (for assign_bin) and self.hd_bins (labels, in
-        row order). No em_gt_hd values at all -> both end up empty.
+        row order). No gt_hd values at all -> both end up empty.
         """
-        values = [r.em_gt_hd for r in self.runs if r.em_gt_hd is not None]
+        values = [r.gt_hd for r in self.runs if r.gt_hd is not None]
         if not values:
             self.hd_bin_edges = []
             self.hd_bins = []
@@ -1329,7 +1333,7 @@ class BenchmarkStats:
         """Reduces ``self.runs`` to a Figure3Data. Call ``collect()`` first."""
         self._compute_hd_bins()
         for record in self.runs:
-            record.hd_bin = assign_bin(record.em_gt_hd, self.hd_bin_edges)
+            record.hd_bin = assign_bin(record.gt_hd, self.hd_bin_edges)
             if self.all_null:
                 pass
             elif record.hd_bin is not None and record.f1 is not None:
@@ -1417,7 +1421,7 @@ class BenchmarkStats:
             mean_dist, sd_dist, dist_minus, dist_plus = summarize_values(
                 [r.em_hd for r in records], self.errorbar, low=0.0, high=1.0
             )
-            gt_values = [r.em_gt_hd for r in records if r.em_gt_hd is not None]
+            gt_values = [r.gt_hd for r in records if r.gt_hd is not None]
             gt_mean_dist, gt_sd_dist, gt_dist_minus, gt_dist_plus = summarize_values(
                 gt_values, self.errorbar, low=0.0, high=1.0
             )
@@ -1498,7 +1502,7 @@ class BenchmarkStats:
         "in_panel_a", "in_panel_b", "in_panel_relerr", "in_panel_em_divergence",
         "in_panel_hd_alt", "hd_bin",
         "null_kl_agg", "alt_kl_agg",
-        "em_hd", "em_gt_hd",
+        "em_hd", "gt_hd",
         "null_mean_norm", "null_cov_norm",
         "null_mean_ABBA", "null_mean_BABA", "null_mean_AABB",
     ] + [f"null_{c}" for c in TOPO_VAR_COV_COLUMNS] + [f"null_{c}" for c in TOPO_WITHIN_COLUMNS] + [
@@ -1523,11 +1527,11 @@ class BenchmarkStats:
     ]
 
     # Columns whose float values are written at full precision instead of
-    # format_number's 3-decimal rounding -- em_gt_hd (the ground-truth joint
+    # format_number's 3-decimal rounding -- gt_hd (the ground-truth joint
     # Hellinger2, straight from gt_stats.txt) is often small enough that
     # 3-decimal rounding destroys most of its significant digits (e.g.
     # 0.0026 -> "0.003"), same reasoning as phlag.py's own report.tsv header.
-    _FULL_PRECISION_COLUMNS = {"em_gt_hd"}
+    _FULL_PRECISION_COLUMNS = {"gt_hd"}
 
     @classmethod
     def _fmt(cls, value, column=None):
@@ -1584,7 +1588,7 @@ class BenchmarkStats:
             "null_kl_agg": record.null_kl_agg,
             "alt_kl_agg": record.alt_kl_agg,
             "em_hd": record.em_hd,
-            "em_gt_hd": record.em_gt_hd,
+            "gt_hd": record.gt_hd,
             "null_mean_norm": record.null_mean_norm,
             "null_cov_norm": record.null_cov_norm,
             "null_mean_ABBA": record.null_mean_ABBA,
@@ -2126,7 +2130,7 @@ class BenchmarkFigurePlotter:
 
         The right (fixed teal) bar is the same distance computed directly on
         the ground-truth Null/Alt split instead of the fitted states -- the
-        per-topology marginal average described at RunRecord.em_gt_hd -- so a
+        per-topology marginal average described at RunRecord.gt_hd -- so a
         cell where the model's fitted states are less separated than the
         ground truth's inherent separation (fitted bar shorter than ground
         truth) is visible at a glance, not just inferable from F1.
@@ -2239,7 +2243,7 @@ class BenchmarkFigurePlotter:
         Shared drawing code for the two hd-by-alt-proportion heatmaps: a
         data.hd_bins x DEFAULT_CONCAT_PATTERNS grid, cells colored by the
         mean of ``metric_attr`` (an HdAltCell field) over the runs in that
-        cell. hd_bins is computed per-run from the observed em_gt_hd range (see
+        cell. hd_bins is computed per-run from the observed gt_hd range (see
         BenchmarkStats._compute_hd_bins), not a fixed [0, 1] split. Empty
         cells (no runs landed there) are left blank, not zero.
         """
@@ -2247,7 +2251,7 @@ class BenchmarkFigurePlotter:
         rows = data.hd_bins
         cols = DEFAULT_CONCAT_PATTERNS
         if not rows:
-            print(f"[skip] {filename}: no em_gt_hd values available to bin -- nothing to draw.")
+            print(f"[skip] {filename}: no gt_hd values available to bin -- nothing to draw.")
             return None
 
         grid = np.full((len(rows), len(cols)), np.nan)
@@ -2373,6 +2377,7 @@ PHLAG_ARG_SPECS = [
     ("emission_lambda", "--lam", False),
     ("double_variance_init", "--double-variance-init", True),
     ("floor_fix", "--floor-fix", "bool"),
+    ("eig_floor", "--eig-floor", "bool"),
     ("no_floor", "--no-floor", True),
     ("null_majority", "--null-majority", "tristate"),
     ("repulsion_optimizer", "--repulsion-optimizer", False),
@@ -2388,7 +2393,7 @@ PHLAG_ARG_SPECS = [
     ("rho", "--rho", False),
     ("beta", "--beta", False),
     ("beta_prime", "--beta-prime", False),
-    ("pareto", "--pareto", True),
+    ("pareto", "--pareto", "optional"),
 ]
 MIRRORED_DESTS = [dest for dest, _, _ in CASTER_ARG_SPECS] + [dest for dest, _, _ in PHLAG_ARG_SPECS]
 
@@ -2469,6 +2474,9 @@ def _build_forward_args(args, specs):
                 tokens.append(flag if value else "--no-" + flag.lstrip("-"))
         elif is_store_true == "bool":
             tokens.append(flag if value else "--no-" + flag.lstrip("-"))
+        elif is_store_true == "optional":
+            if value:
+                tokens += [flag] if value is True else [flag, str(value)]
         elif is_store_true:
             if value:
                 tokens.append(flag)
@@ -2492,6 +2500,7 @@ def _explicit_dests(argv, parser):
 
 
 def _build_parser():
+    from phlag.phlag import PARETO_MODES
     parser = argparse.ArgumentParser(
         description="Benchmark: run caster and phlag over every dataset in simulations/ "
                     "(always a fresh caster+phlag pass, skipping only items whose "
@@ -2639,6 +2648,10 @@ def _build_parser():
         help="Forwarded to phlag's --floor-fix/--no-floor-fix (default: on).",
     )
     parser.add_argument(
+        "--eig-floor", dest="eig_floor", action=argparse.BooleanOptionalAction, default=True,
+        help="Forwarded to phlag's --eig-floor/--no-eig-floor (repulsion only; default: on).",
+    )
+    parser.add_argument(
         "--no-floor", dest="no_floor", action="store_true",
         help="Forwarded to phlag's --no-floor.",
     )
@@ -2656,9 +2669,10 @@ def _build_parser():
         help="Forwarded to phlag's --annealing.",
     )
     phlag_group.add_argument(
-        "--pareto", dest="pareto", action="store_true",
-        help="Forwarded to phlag's --pareto (per-locus preset sweep -> <pattern>_pareto.png/.tsv next to each report; "
-             "sweep configs' reports in <label>/ subdirs, not summarized).",
+        "--pareto", dest="pareto", nargs="?", const=True, default=False, choices=PARETO_MODES,
+        help="Forwarded to phlag's --pareto. Bare: per-locus preset sweep -> <pattern>_pareto.png/.tsv next to each report "
+             "(sweep configs' reports in <label>/ subdirs, not summarized). em/transition/hmm: per locus, only the chosen "
+             "preset fit is reported; path segment 'pareto-<mode>'.",
     )
     phlag_group.add_argument(
         "--mu", dest="lm_damping", type=float, default=1.0,
@@ -2762,6 +2776,8 @@ def parse_arguments(argv=None):
         args.step_size = args.window_size
     if args.site is None:
         args.site = not args.pair
+    if "repulsion" not in (args.null_emission_parameterization, args.alt_emission_parameterization):
+        args.eig_floor = False
     if args.sweep is not None:
         args.sweep = _resolve_sweep_spec(args.sweep, parser, args.explicit_dests)
     return args
@@ -3159,6 +3175,15 @@ def run_all(args, sim_root, out_dir):
 
     from phlag.phlag import pinned_ws_args
 
+    def pareto_fits_args(report_path):
+        if not isinstance(args.pareto, str):
+            return []
+        reports = (out_dir / "reports").resolve()
+        rel = pathlib.Path(report_path).resolve().relative_to(reports)
+        src = (out_dir.parent / "reports" / rel).resolve()
+        src = src.with_name(f"{src.stem}_pareto.tsv")
+        return ["--pareto-fits", str(src)] if src.exists() else []
+
     def run_phlag_item(item):
         rel_path, fasta_path, scores_path, report_path = item
         with core_token():
@@ -3167,7 +3192,8 @@ def run_all(args, sim_root, out_dir):
                 + ["--output-base", report_base_override, "--bench"]
                 + phlag_forward_args
                 + (["-o", str(report_path)] if args.pareto else [])
-                + pinned_ws_args(scores_path),
+                + pinned_ws_args(scores_path)
+                + pareto_fits_args(report_path),
                 "phlag",
                 cwd=str(snapshot_root), env=snapshot_env,
             )
@@ -3177,7 +3203,7 @@ def run_all(args, sim_root, out_dir):
     for item in items:
         rel_path, fasta_path, scores_path, report_path = item
         pattern_rel = f"{rel_path}/{fasta_path.stem}"
-        if report_path.exists() and not (args.pareto and not report_path.with_name(f"{report_path.stem}_pareto.tsv").exists()):
+        if report_path.exists() and not (args.pareto is True and not report_path.with_name(f"{report_path.stem}_pareto.tsv").exists()):
             skipped_present += 1
         elif not scores_path.exists():
             msg = f"{pattern_rel}: scores.tsv missing (caster failed above), skipping phlag"
@@ -3231,7 +3257,7 @@ ANALYSIS_METRICS = ["accuracy", "tpr", "fpr", "precision", "f1", "roc_auc"] + ["
     f"relerr_{topo}_{state}"
     for topo in TOPOLOGY_NAMES
     for state in RELERR_STATES
-] + ["em_hd", "em_gt_hd"] + [
+] + ["em_hd", "gt_hd"] + [
     "null_mean_norm", "null_cov_norm",
     "null_mean_ABBA", "null_mean_BABA", "null_mean_AABB",
 ] + [f"null_{c}" for c in TOPO_VAR_COV_COLUMNS] + [f"null_{c}" for c in TOPO_WITHIN_COLUMNS] + [
@@ -3385,6 +3411,8 @@ def default_create_path(args):
         parts.append("all-null")
     if args.shuffle_null:
         parts.append("shuffle-null")
+    if isinstance(args.pareto, str):
+        parts.append(f"pareto-{args.pareto}")
     return "/".join(parts)
 
 
@@ -3448,6 +3476,10 @@ def finished_with_same_args(args, out_dir):
     defaults = json.loads(json.dumps({dest: parser.get_default(dest) for dest in MIRRORED_DESTS}, default=str))
     defaults["site"] = False
     defaults["shuffle_null"] = False
+    if args.pareto is True:
+        current.pop("pareto")
+        if not (out_dir / "pareto").is_dir():
+            return False
     return all(recorded.get(dest, defaults[dest]) == value for dest, value in current.items())
 
 
@@ -3460,6 +3492,43 @@ def claim_run_dir(out_dir):
         lock.close()
         return None
     return lock
+
+
+def best_pareto_report(report_path):
+    import pandas as pd
+
+    pareto_tsv = report_path.with_name(f"{report_path.stem}_pareto.tsv")
+    if not pareto_tsv.exists():
+        return None
+    best = pd.read_csv(pareto_tsv, sep="\t").sort_values("score", ascending=False, na_position="last", kind="stable")
+    return pathlib.Path(best["report"].iloc[0]), best["config"].iloc[0]
+
+
+def summarize_pareto(stats, out_dir, dest_dir=None):
+    import collections
+    import copy
+
+    dest_dir = pathlib.Path(dest_dir) if dest_dir is not None else out_dir / "pareto"
+    chosen = collections.Counter()
+
+    def report_map(path):
+        best = best_pareto_report(path)
+        if best is None:
+            return None
+        chosen[best[1]] += 1
+        return best[0]
+
+    best_stats = copy.copy(stats)
+    best_stats.collect(base_override=get_run_reports_base_override(out_dir), report_map=report_map)
+    if not best_stats.runs:
+        print(f"{RED}[pareto] no *_pareto.tsv under {out_dir / 'reports'} -- skipping pareto tables{RESET}")
+        return
+    runs_path, _ = best_stats.write_tables(dest_dir)
+    compute_analysis(runs_path)
+    (dest_dir / "args.json").write_text(
+        json.dumps({**_read_args_json(out_dir / "args.json"), "pareto": True}, indent=2, default=str) + "\n")
+    print(f"Wrote pareto max:     {dest_dir} ({len(best_stats.runs)} reports; top configs: "
+          + ", ".join(f"{c} x{n}" for c, n in chosen.most_common(3)) + ")")
 
 
 def summarize(args, sim_root, stats, out_dir, start_time=None):
@@ -3516,6 +3585,11 @@ def summarize(args, sim_root, stats, out_dir, start_time=None):
 
     _analysis_df, analysis_path = compute_analysis(runs_path)
     print(f"Wrote analysis table: {analysis_path}")
+
+    if args.pareto is True:
+        summarize_pareto(stats, out_dir)
+        (out_dir / "args.json").write_text(
+            json.dumps({**_read_args_json(out_dir / "args.json"), "pareto": False}, indent=2, default=str) + "\n")
 
     print(f"Reports at: {out_dir / 'reports'}")
 
