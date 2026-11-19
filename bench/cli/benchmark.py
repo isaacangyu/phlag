@@ -2475,7 +2475,9 @@ def _build_forward_args(args, specs):
         elif is_store_true == "bool":
             tokens.append(flag if value else "--no-" + flag.lstrip("-"))
         elif is_store_true == "optional":
-            if value:
+            if flag == "--pareto" and value:
+                tokens += [flag] + {True: ["em-hmm"]}.get(value, [str(value)])
+            elif value:
                 tokens += [flag] if value is True else [flag, str(value)]
         elif is_store_true:
             if value:
@@ -2500,7 +2502,6 @@ def _explicit_dests(argv, parser):
 
 
 def _build_parser():
-    from phlag.phlag import PARETO_MODES
     parser = argparse.ArgumentParser(
         description="Benchmark: run caster and phlag over every dataset in simulations/ "
                     "(always a fresh caster+phlag pass, skipping only items whose "
@@ -2669,8 +2670,8 @@ def _build_parser():
         help="Forwarded to phlag's --annealing.",
     )
     phlag_group.add_argument(
-        "--pareto", dest="pareto", nargs="?", const=True, default=False, choices=PARETO_MODES,
-        help="Forwarded to phlag's --pareto. Bare: per-locus preset sweep -> <pattern>_pareto.png/.tsv next to each report "
+        "--pareto", dest="pareto", nargs="?", const=True, default=False, choices=("em", "transition", "hmm"),
+        help="Forwarded to phlag's --pareto (bare -> 'em-hmm', hmm -> bare). Bare: per-locus preset sweep -> <pattern>_pareto.png/.tsv next to each report "
              "(sweep configs' reports in <label>/ subdirs, not summarized). em/transition/hmm: per locus, only the chosen "
              "preset fit is reported; path segment 'pareto-<mode>'.",
     )

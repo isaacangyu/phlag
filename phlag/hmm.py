@@ -1,3 +1,4 @@
+import copy
 import math
 
 import jax
@@ -1001,6 +1002,10 @@ def params_all_finite(params):
     return jnp.all(jnp.array([jnp.all(jnp.isfinite(leaf)) for leaf in jax.tree_util.tree_leaves(params)]))
 
 
+_EM_STEPS = {}
+_TRACED_EMISSION_ATTRS = ("penalty_lambda", "sigma_min")
+
+
 class ParamsPhlagHMM(NamedTuple):
     initial: ParamsStandardHMMInitialState
     transitions: ParamsStandardHMMTransitions
@@ -1034,10 +1039,7 @@ class PhlagHMM(HMM):
         self.initial_probs_m_step_state = None
         self.emissions_m_step_state = None
         self.transitions_m_step_state = None
-        # Cache for fit_em's compiled em_step closure, keyed on the identity of
-        # the (props, emissions, inputs) it was built for -- see fit_em.
-        self._jit_em_step = None
-        self._jit_em_step_key = None
+        self._em_steps = {}
 
         self.initial_component = StandardHMMInitialState(
             num_states=self.num_states, initial_probs_concentration=self.initial_probs_concentration
@@ -1192,6 +1194,52 @@ class PhlagHMM(HMM):
         )
         return (initial_stats, transition_stats, emission_stats), posterior.marginal_loglik
 
+    def _hypers(self):
+        hypers = {
+            "initial": self.initial_component.initial_probs_concentration,
+            "transition": self.transition_component.concentration,
+        }
+        if isinstance(self.emission_component, PhlagHMMEmissions):
+            for name in _TRACED_EMISSION_ATTRS:
+                hypers[name] = jnp.asarray(getattr(self.emission_component, name), dtype=jnp.float32)
+        return hypers
+
+    def _with_hypers(self, hypers):
+        model = copy.copy(self)
+        model.initial_component = copy.copy(self.initial_component)
+        model.initial_component.initial_probs_concentration = hypers["initial"]
+        model.transition_component = copy.copy(self.transition_component)
+        model.transition_component.concentration = hypers["transition"]
+        model.emission_component = copy.copy(self.emission_component)
+        for name in _TRACED_EMISSION_ATTRS:
+            if name in hypers:
+                setattr(model.emission_component, name, hypers[name])
+        return model
+
+    def _em_step_fn(self, props):
+        emission = self.emission_component
+        trainable = tuple(
+            leaf.trainable for leaf in jax.tree_util.tree_leaves(
+                props, is_leaf=lambda x: isinstance(x, ParameterProperties))
+        )
+        key = (self.num_states, self.transition_component.dirichlet_mean, trainable)
+        if isinstance(emission, PhlagHMMEmissions):
+            cache = _EM_STEPS
+            key += tuple(sorted((k, v) for k, v in vars(emission).items() if k not in _TRACED_EMISSION_ATTRS))
+        else:
+            cache = self._em_steps
+        if key not in cache:
+            @jax.jit
+            def em_step(hypers, params, m_step_state, batch_emissions, batch_inputs):
+                model = self._with_hypers(hypers)
+                batch_stats, lls = jax.vmap(partial(model.e_step, params))(batch_emissions, batch_inputs)
+                lp = model.log_prior(params) + lls.sum()
+                params, m_step_state = model.m_step(params, props, batch_stats, m_step_state)
+                return params, m_step_state, lp
+
+            cache[key] = em_step
+        return cache[key]
+
     def fit_em(
         self,
         params,
@@ -1208,20 +1256,8 @@ class PhlagHMM(HMM):
         batch_emissions = ensure_array_has_batch_dim(emissions, self.emission_shape)
         batch_inputs = ensure_array_has_batch_dim(inputs, self.inputs_shape)
 
-
-        cache_key = (id(props), id(emissions), id(inputs))
-        if self._jit_em_step is None or self._jit_em_step_key != cache_key:
-            @jax.jit
-            def em_step(params, m_step_state):
-                batch_stats, lls = jax.vmap(partial(self.e_step, params))(batch_emissions, batch_inputs)
-                lp = self.log_prior(params) + lls.sum()
-                params, m_step_state = self.m_step(params, props, batch_stats, m_step_state)
-                return params, m_step_state, lp
-
-            self._jit_em_step = em_step
-            self._jit_em_step_key = cache_key
-
-        em_step = self._jit_em_step
+        em_step = self._em_step_fn(props)
+        hypers = self._hypers()
 
         log_probs = []
         if outer_iter is not None:
@@ -1246,7 +1282,7 @@ class PhlagHMM(HMM):
 
         last_finite_params, last_finite_lp = params, jnp.nan
         for step in range(num_iters):
-            params, m_step_state, marginal_loglik = em_step(params, m_step_state)
+            params, m_step_state, marginal_loglik = em_step(hypers, params, m_step_state, batch_emissions, batch_inputs)
             log_probs.append(marginal_loglik)
             if step_callback is not None:
                 step_callback(params)

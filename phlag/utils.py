@@ -156,7 +156,7 @@ NULL_ORDER_FILENAME = "null_order.txt"
 STATE_LABELS = {"Null": "Null", "Alt": "Outlier", "Overall": "Overall"}
 _GT_STATS_KEYS = {"Outlier": "Alt"}
 
-PHLAG_PLOT_CHOICES = ["em", "states", "relerr", "correlations", "topologies_3d", "pareto"]
+PHLAG_PLOT_CHOICES = ["em", "states", "relerr", "correlations", "topologies_3d", "pareto", "dist"]
 EM_ITERS_RE = re.compile(r"em_iters_([1-9]\d*)")
 
 
@@ -222,6 +222,25 @@ def gaussian_hellinger2_batch(mu1, Sigma1, mu2, Sigma2, eps=1e-6):
     quad = np.einsum("...i,...i->...", diff, np.linalg.solve(Sigma_avg, diff[..., None])[..., 0])
     bc = np.exp(0.25 * logdet1 + 0.25 * logdet2 - 0.5 * logdet_avg - 0.125 * quad)
     return np.clip(1.0 - bc, 0.0, None)
+
+
+def empirical_hellinger2(a, b):
+    import numpy as np
+    if len(a) < 2 or len(b) < 2:
+        return np.nan
+    a = np.asarray(a, dtype=float).reshape(len(a), -1)
+    b = np.asarray(b, dtype=float).reshape(len(b), -1)
+    pooled = np.vstack([a, b])
+    d = pooled.shape[1]
+    k = max(2, int(round(len(pooled) ** (1 / (d + 2)))))
+    edges = [np.unique(np.quantile(pooled[:, j], np.linspace(0, 1, k + 1))) for j in range(d)]
+    def cells(x):
+        idx = [np.clip(np.searchsorted(e, x[:, j], side="right") - 1, 0, max(len(e) - 2, 0)) for j, e in enumerate(edges)]
+        return np.ravel_multi_index(idx, [max(len(e) - 1, 1) for e in edges])
+    size = int(np.prod([max(len(e) - 1, 1) for e in edges]))
+    p = np.bincount(cells(a), minlength=size) / len(a)
+    q = np.bincount(cells(b), minlength=size) / len(b)
+    return float(max(1.0 - np.sum(np.sqrt(p * q)), 0.0))
 
 
 def bootstrap_substring_pvalues(Y, labels, proportions, reps_per_window=100, seed=0, chunk=200_000):
