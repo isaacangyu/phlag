@@ -156,7 +156,7 @@ NULL_ORDER_FILENAME = "null_order.txt"
 STATE_LABELS = {"Null": "Null", "Alt": "Outlier", "Overall": "Overall"}
 _GT_STATS_KEYS = {"Outlier": "Alt"}
 
-PHLAG_PLOT_CHOICES = ["em", "states", "relerr", "correlations", "topologies_3d", "pareto", "dist"]
+PHLAG_PLOT_CHOICES = ["dist", "states", "relerr", "correlations", "topologies_3d", "pareto"]
 EM_ITERS_RE = re.compile(r"em_iters_([1-9]\d*)")
 
 
@@ -612,7 +612,7 @@ def get_short_sim_name(sim_name):
 
 _NODE_NAME_PATH_MODIFIERS = {
     "site", "snr-max", "snr-avg", "signal-max", "signal-avg", "ilr", "normalize", "norm-eps", "exp-minus", "all-null", "shuffle-null", "gaussian", "gmm",
-    "var2x", "repulsion", "annealing", "floor-fix", "eig-floor", "no-floor", "null-majority", "no-null-majority",
+    "var2x", "repulsion", "annealing", "floor-fix", "eig-floor", "ehd", "no-floor", "null-majority", "no-null-majority",
 }
 _NODE_NAME_WINDOW_RE = re.compile(r'^[wc]\d+[kKmM]?_s\d+[kKmM]?(_z)?$')
 _NODE_NAME_RHO_BETA_RE = re.compile(r'^rho[-\d.eE+]+_beta(prime)?[-\d.eE+]+$')
@@ -783,6 +783,7 @@ PHLAG_SEGMENT_DEFAULTS = {
     "double_variance_init": False,
     "floor_fix": False,
     "eig_floor": False,
+    "ehd": False,
     "no_floor": False,
     "alt_emission_parameterization": "free",
     "annealing": False,

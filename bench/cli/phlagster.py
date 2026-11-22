@@ -147,7 +147,7 @@ def build_parser(input_file=True):
         "--no-plots",
         dest="no_plots",
         action="store_true",
-        help="Skip every diagnostic plot in both stages (caster's scatter.png, phlag's em.png/states.png/"
+        help="Skip every diagnostic plot in both stages (caster's scatter.png, phlag's dist.png/states.png/"
              "correlations.png) -- only scores.tsv and report.tsv are produced.",
     )
     parser.add_argument(

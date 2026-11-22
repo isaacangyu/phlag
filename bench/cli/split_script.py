@@ -340,6 +340,16 @@ def check_duplicates(runs):
     return deps
 
 
+PARETO_JOBS = 8
+
+
+def pareto_jobs(argv):
+    if argv[0] != "phlag" or "--pareto" not in argv or "--pareto-jobs" in argv:
+        return 0
+    i = argv.index("--pareto")
+    return 0 if argv[i + 1:i + 2] == ["transition"] else PARETO_JOBS
+
+
 def plan(script, budget=None):
     if budget is None:
         from bench.cli.benchmark import TOTAL_CORE_BUDGET
@@ -363,6 +373,15 @@ def plan(script, budget=None):
         raise SystemExit(f"split_script: {script} has bad commands, nothing run:\n  " + "\n  ".join(errors))
     if not runs:
         raise SystemExit(f"split_script: no commands in {script}")
+    unique, seen_argv = [], {}
+    for line, name, argv in runs:
+        key = tuple(argv)
+        if key in seen_argv:
+            print(f"split_script: skipping {name}, same command as {seen_argv[key]}", file=sys.stderr)
+            continue
+        seen_argv[key] = name
+        unique.append((line, name, argv))
+    runs = unique
     deps = check_duplicates(runs)
     parallel = min(len(runs), budget)
     cores = max(1, budget // parallel)
@@ -372,9 +391,12 @@ def plan(script, budget=None):
         seen[name] = seen.get(name, 0) + 1
         if seen[name] > 1:
             name = f"{name}-{seen[name]}"
-        threads = 1 if argv[0] == "benchmark" else cores
+        jobs = pareto_jobs(argv)
+        if jobs:
+            argv = [*argv[:2], "--pareto-jobs", str(jobs), *argv[2:]]
+        threads = 1 if argv[0] == "benchmark" or jobs else cores
         env = f"PHLAG_BENCH_JOBS={parallel} OMP_NUM_THREADS={threads} OPENBLAS_NUM_THREADS={threads} MKL_NUM_THREADS={threads} NUMEXPR_NUM_THREADS={threads}"
-        planned.append((line, name, f"{env} {shlex.join(argv)}", 0 if argv[0] == "benchmark" else threads))
+        planned.append((line, name, f"{env} {shlex.join(argv)}", 0 if argv[0] == "benchmark" else jobs or threads))
     waits_for = {planned[i][1]: sorted(planned[j][1] for j in owners) for i, owners in deps.items() if owners}
     planned.sort(key=lambda item: item[1] in waits_for)
     return parallel, lines, planned, waits_for

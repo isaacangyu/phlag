@@ -177,6 +177,43 @@ def gaussian_bhattacharyya_coefficient(mu1, Sigma1, mu2, Sigma2):
     return jnp.exp(log_coef - 0.125 * quad)
 
 
+GL_NODES = np.array([-np.sqrt(0.6), 0.0, np.sqrt(0.6)])
+GL_WEIGHTS = np.array([5 / 9, 8 / 9, 5 / 9])
+
+
+def ehd_grid(Y):
+    Y = np.asarray(Y, dtype=float).reshape(len(Y), -1)
+    d = Y.shape[1]
+    k = max(2, int(round(len(Y) ** (1 / (d + 2)))))
+    axes = []
+    for j in range(d):
+        e = np.unique(np.quantile(Y[:, j], np.linspace(0, 1, k + 1)))
+        if len(e) < 2:
+            e = np.array([e[0] - 0.5, e[0] + 0.5])
+        half, mid = 0.5 * np.diff(e), 0.5 * (e[1:] + e[:-1])
+        axes.append(((mid[:, None] + half[:, None] * GL_NODES).ravel(),
+                     (half[:, None] * GL_WEIGHTS).ravel(),
+                     np.repeat(np.arange(len(e) - 1), len(GL_NODES)), len(e) - 1))
+    mesh = lambda i: np.stack(np.meshgrid(*[a[i] for a in axes], indexing="ij"), -1).reshape(-1, d)
+    shape = [a[3] for a in axes]
+    cell = np.ravel_multi_index(mesh(2).T, shape)
+    return (jnp.asarray(mesh(0), jnp.float32), jnp.asarray(np.prod(mesh(1), axis=1), jnp.float32),
+            jnp.asarray(cell)), int(np.prod(shape))
+
+
+def gaussian_cell_masses(mu, Sigma, grid, n_cells):
+    pts, w, cell = grid
+    dens = jnp.exp(jax.scipy.stats.multivariate_normal.logpdf(pts, mu, Sigma))
+    m = jax.ops.segment_sum(w * dens, cell, num_segments=n_cells)
+    return m / (jnp.sum(m) + 1e-30)
+
+
+def gaussian_histogram_bc(mu1, Sigma1, mu2, Sigma2, grid, n_cells):
+    p = gaussian_cell_masses(mu1, Sigma1, grid, n_cells)
+    q = gaussian_cell_masses(mu2, Sigma2, grid, n_cells)
+    return jnp.sum(jnp.sqrt(p * q + 1e-20))
+
+
 def emission_norm_str(params):
     means = params.emissions.means
     covs = params.emissions.covariances
@@ -496,8 +533,10 @@ class PhlagHMMEmissions(HMMEmissions):
         anchor_value: float = 0.0,
         cov_floor: float = COV_FLOOR,
         no_floor: bool = False,
+        ehd_grid=None,
     ):
         self.num_states = num_states
+        self.ehd_grid, self.ehd_cells = ehd_grid if ehd_grid is not None else (None, 0)
         self.cov_floor = cov_floor
         self.end_floor = 0.0 if no_floor else cov_floor
         self.emission_dim = emission_dim
@@ -642,7 +681,8 @@ class PhlagHMMEmissions(HMMEmissions):
             # state. Scale the effective penalty by n so it stays proportionate
             # to ll regardless of occupancy.
             effective_lambda = penalty_lambda * n
-            bc = gaussian_bhattacharyya_coefficient(mu, Sigma, mu_target, Sigma_target)
+            bc = (gaussian_histogram_bc(mu, Sigma, mu_target, Sigma_target, self.ehd_grid, self.ehd_cells) if self.ehd_grid is not None
+                  else gaussian_bhattacharyya_coefficient(mu, Sigma, mu_target, Sigma_target))
             return -(ll - effective_lambda * bc)  # repulsion: reward small BC, i.e. large Hellinger distance
 
         mu0 = xbar
@@ -1072,6 +1112,7 @@ class PhlagHMM(HMM):
                 anchor_value=kwargs.get("anchor_value", 0.0),
                 cov_floor=kwargs.get("cov_floor", COV_FLOOR),
                 no_floor=kwargs.get("no_floor", False),
+                ehd_grid=kwargs.get("ehd_grid"),
             )
         super().__init__(
             num_states=self.num_states,
@@ -1202,6 +1243,8 @@ class PhlagHMM(HMM):
         if isinstance(self.emission_component, PhlagHMMEmissions):
             for name in _TRACED_EMISSION_ATTRS:
                 hypers[name] = jnp.asarray(getattr(self.emission_component, name), dtype=jnp.float32)
+            if self.emission_component.ehd_grid is not None:
+                hypers["ehd_grid"] = self.emission_component.ehd_grid
         return hypers
 
     def _with_hypers(self, hypers):
@@ -1214,6 +1257,8 @@ class PhlagHMM(HMM):
         for name in _TRACED_EMISSION_ATTRS:
             if name in hypers:
                 setattr(model.emission_component, name, hypers[name])
+        if "ehd_grid" in hypers:
+            model.emission_component.ehd_grid = hypers["ehd_grid"]
         return model
 
     def _em_step_fn(self, props):
@@ -1225,7 +1270,8 @@ class PhlagHMM(HMM):
         key = (self.num_states, self.transition_component.dirichlet_mean, trainable)
         if isinstance(emission, PhlagHMMEmissions):
             cache = _EM_STEPS
-            key += tuple(sorted((k, v) for k, v in vars(emission).items() if k not in _TRACED_EMISSION_ATTRS))
+            key += tuple(sorted((k, v) for k, v in vars(emission).items() if k not in (*_TRACED_EMISSION_ATTRS, "ehd_grid")))
+            key += (emission.ehd_grid is not None,)
         else:
             cache = self._em_steps
         if key not in cache:

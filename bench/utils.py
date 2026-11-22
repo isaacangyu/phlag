@@ -237,7 +237,7 @@ def _row_axis_display(name, value):
 
 _ROW_AXIS_TITLE_PREFIX = {
     "fraction_bin": "outlier fraction", "anomaly_fraction": "outlier fraction", "outlier_pct": "outlier",
-    "em_hd_bin": "EM HD", "gt_hd_bin": "EM GT HD",
+    "em_hd_bin": "EM HD", "gt_hd_bin": "ground truth HD",
 }
 
 
@@ -1570,7 +1570,7 @@ class CrossRunAnalysis:
                                color=palette[config])
                 ax.set_xticks(range(len(sizes)))
                 ax.set_xticklabels(size_labels, fontsize=8)
-                ax.set_ylabel(metric if ci == 0 else "")
+                ax.set_ylabel(_scatter_axis_label(metric) if ci == 0 else "")
                 _apply_bounded_yaxis(ax, metric)
         handles = [plt.Rectangle((0, 0), 1, 1, facecolor=palette.get(c, "none"), edgecolor="none") for c in legend_labels]
         _suptitle(fig, title or ", ".join(f"{k}={v}" for k, v in axes.items()), fontsize=10)
@@ -2911,6 +2911,8 @@ class CrossRunAnalysis:
         self._last_configs = configs
         suffix = self._title_suffix(configs) if show_config_suffix else ""
         params, suffix = (_compose_title(suffix), "") if title else ("", suffix)
+        if plot_type == "line" and options.get("pareto_configs"):
+            return _tag_legend_params([self._plot_pareto_param_lines(configs, metrics, suffix, title, options)], params)
         if plot_type == "scatter" or xy_violin:
             return _tag_legend_params([self._plot_metric_scatter(configs, metrics, suffix, title, options, color,
                                                                  violin=xy_violin)], params)
@@ -2960,8 +2962,12 @@ class CrossRunAnalysis:
         point per run row; hue = config, or `color` (a runs.tsv column).
         violin=True (plot_type="violin" + color): adds a violin of y per
         distinct x value and jitters the points. options={"diagonal": True}
-        draws y=x; {"marginals": True} adds per-config x (top) and y (right,
-        sideways) histograms with mean line and ±std band."""
+        draws y=x; {"color_diff": "--flag"} colors by `color` of the flag-on
+        run minus its flag-off twin (same args.json otherwise); {"marginals": True} adds per-config x (top) and y (right,
+        sideways) histograms with mean line and ±std band. {"pareto_configs": True,
+        "best_config": "f1"} keeps each run's best <pattern>_pareto.tsv config by that metric ("final" = eHD − null frac pick);
+        color --rho/--beta/--lam: red = param unused; ties → mean rho, geometric mean beta/lam
+        over tied configs having the param (x/y from the first tied row)."""
         kind = "violin" if violin else "scatter"
         if len(metrics) != 2 or any(isinstance(m, tuple) for m in metrics):
             raise ValueError(f"plot_type={kind!r} takes metrics=[x, y], got {metrics}")
@@ -2972,6 +2978,9 @@ class CrossRunAnalysis:
             dfs = {label: _topology_gt_hd(d, self._get_args) for label, d in dfs.items()}
         if options.get("pareto_configs"):
             dfs = {label: _expand_pareto_configs(d, options.get("exclude_configs", ())) for label, d in dfs.items()}
+            best = options.get("best_config")
+            if best:
+                dfs = {label: _best_pareto_config_rows(d, best) if not d.empty else d for label, d in dfs.items()}
         if "viterbi_transitions" in {x, y, c}:
             for d in dfs.values():
                 if not d.empty:
@@ -2990,8 +2999,25 @@ class CrossRunAnalysis:
         for col in (x, y) + ((c,) if c else ()):
             if not any(col in d.columns for d in dfs.values()):
                 raise ValueError(f"{col!r} is not a runs.tsv column (see cra.columns)")
-        spec = _color_spec([v for d in dfs.values() if c in d.columns for v in d[c]], color, log=color == "bl",
-                           cmap="viridis") if c else None
+        diff_flag = options.get("color_diff")
+        if diff_flag:
+            if not c:
+                raise ValueError("color_diff needs color=<metric>")
+            dest = _strip_flag(diff_flag).replace("-", "_")
+            name = f"Δ {_scatter_axis_label(c)} ({dest} − no {dest})"
+            dfs = {label: self._attach_twin_diff(d, c, dest, name) for label, d in dfs.items()}
+            c = color = name
+        spec = _color_spec([v for d in dfs.values() if c in d.columns for v in d[c]], color, log=color in ("bl", "--beta", "--lam"),
+                           cmap="RdBu" if diff_flag else "viridis") if c else None
+        if diff_flag and spec:
+            lim = max(abs(spec["norm"].vmin), abs(spec["norm"].vmax)) or 1.0
+            spec["norm"] = matplotlib.colors.Normalize(-lim, lim)
+        missing = "red" if options.get("pareto_configs") and c in ("--rho", "--beta", "--lam", "--rho_sd", "--beta_sd", "--lam_sd") else "gray"
+        best = options.get("pareto_configs") and options.get("best_config")
+        kde_col = f"{c}_vals" if best and c in ("--rho", "--beta", "--lam") else None
+        kde = {}
+        best_desc = best and ("— best config per replicate" + (f", colored by {'mean ' if kde_col else ''}{_scatter_axis_label(c)}" if c else "")
+                              + (" (red = not used)" if missing == "red" else ""))
         facet = options.get("facet")
         if facet and not any(facet in d.columns for d in dfs.values()):
             raise ValueError(f"facet={facet!r} is not a runs.tsv column (see cra.columns)")
@@ -3012,7 +3038,7 @@ class CrossRunAnalysis:
                 d = d[np.isfinite(d[x].astype(float)) & np.isfinite(d[y].astype(float))]
                 if d.empty:
                     continue
-                colors = [_color_of(spec, v) for v in _color_codes(spec, list(d[c]))] if spec else [_config_color(i)] * len(d)
+                colors = [_color_of(spec, v, missing) for v in _color_codes(spec, list(d[c]))] if spec else [_config_color(i)] * len(d)
                 xs = d[x].astype(float).to_numpy()
                 if violin:
                     levels = np.unique(xs)
@@ -3025,24 +3051,30 @@ class CrossRunAnalysis:
                         body.set(facecolor="lightgray", edgecolor="gray", alpha=0.5, zorder=1)
                     parts["cmedians"].set(color="black", linewidth=1.2, zorder=3)
                     xs = xs + np.random.default_rng(0).uniform(-width / 4, width / 4, len(xs))
-                ax.scatter(xs, d[y], s=10, alpha=0.5, c=colors, linewidths=0, marker="os^vD<>"[i % 7] if spec else "o",
-                           zorder=2)
+                ax.scatter(xs, d[y], s=10, alpha=0.5 if not diff_flag else 0.8, c=colors, linewidths=0.3 if diff_flag else 0,
+                           edgecolors="#999999", marker="os^vD<>"[i % 7] if spec else "o", zorder=2)
+                if kde_col and kde_col in d.columns:
+                    kde.setdefault(id(ax), (ax, []))[1].extend(d[kde_col])
                 rho = stats.spearmanr(d[x], d[y]).correlation if len(d) > 2 else np.nan
                 rhos.append((rho, len(d)))
                 pts.append(d[[x, y]].astype(float))
                 marg.setdefault(id(ax), (ax, []))[1].append((i, xs, d[y].astype(float).to_numpy()))
-                if facet is not None:
-                    ax.text(0.02, 0.98 - 0.06 * i, f"ρ={rho:.2f}, n={len(d)}", transform=ax.transAxes, fontsize=7, va="top",
-                            color="black" if spec else _config_color(i))
+                if not best_desc:
+                    ax.text(0.02, 0.98 - 0.06 * i, f"Spearman ρ={rho:.2f}, n={len(d)}", transform=ax.transAxes,
+                            fontsize=8, va="top", color="black" if spec else _config_color(i),
+                            bbox=dict(facecolor="white", alpha=0.7, edgecolor="none", pad=1.5), zorder=5)
             if not rhos:
                 continue
             handles.append(matplotlib.lines.Line2D([], [], marker="os^vD<>"[i % 7] if spec else "o", linestyle="",
                                                    color="gray" if spec else _config_color(i)))
             mx, my = pd.concat(pts).mean()
             means = f"mean {_scatter_axis_label(x, self._gt_hd_topologies)}={mx:.3f}, {_scatter_axis_label(y, self._gt_hd_topologies)}={my:.3f}"
-            labels.append(f"{label} ({means})" if facet is not None else f"{label} (ρ={rhos[0][0]:.2f}, n={rhos[0][1]}, {means})")
+            labels.append(f"{label} ({means})")
         if not handles:
             raise ValueError(f"No {x}/{y} values for {[l for l, _ in configs]}")
+        if missing == "red":
+            handles.append(matplotlib.lines.Line2D([], [], marker="o", linestyle="", color="red"))
+            labels.append(f"{_scatter_axis_label(c)} not used")
         for ax, fv in zip(axs.flat, facets):
             if options.get("logx"):
                 ax.set_xscale("log")
@@ -3050,9 +3082,14 @@ class CrossRunAnalysis:
                 ax.set_yscale("log")
             if options.get("diagonal"):
                 ax.axline((0, 0), slope=1, color="black", linestyle="--", linewidth=1, alpha=0.6, zorder=0)
+            if options.get("zero"):
+                ax.axhline(0, color="black", linewidth=1.2, alpha=0.8, zorder=1)
+                ax.axvline(0, color="black", linewidth=1.2, alpha=0.8, zorder=1)
             ax.grid(alpha=0.25)
             if facet is not None:
                 ax.set_title(f"{_ROW_AXIS_TITLE_PREFIX.get(facet, facet)} {_row_axis_display(facet, fv)}", fontsize=9)
+        for ax, vals in kde.values():
+            _draw_param_kde(ax, vals, _scatter_axis_label(c), log=c != "--rho")
         if options.get("marginals") and not violin:
             for ax, groups in marg.values():
                 _draw_scatter_marginals(ax, groups, None if spec is None else "black")
@@ -3067,13 +3104,91 @@ class CrossRunAnalysis:
             ax.legend([matplotlib.lines.Line2D([], [], color=_color_of(spec, k), linewidth=2) for k in range(len(spec["cats"]))],
                       spec["cats"], title=_scatter_axis_label(c), fontsize=7, title_fontsize=8, loc="best")
         _suptitle(fig, _compose_title(suffix, title, f"{_scatter_axis_label(y, self._gt_hd_topologies)} vs "
-                                                     f"{_scatter_axis_label(x, self._gt_hd_topologies)} (Spearman ρ)"), fontsize=10)
+                                                     f"{_scatter_axis_label(x, self._gt_hd_topologies)} "
+                                                     + (best_desc or "(Spearman ρ)")), fontsize=10)
         _legend_below_axes(fig, handles, labels, ncol=1, fontsize=8, right=right)
         if bar:
             top, bottom = axs[0][-1].get_position().y1, axs[-1][-1].get_position().y0
             cax = fig.add_axes([right + 0.15 / fig.get_figwidth(), bottom, 0.15 / fig.get_figwidth(), top - bottom])
             fig.colorbar(matplotlib.cm.ScalarMappable(norm=spec["norm"], cmap=spec["cmap"]), cax=cax,
                          label=_scatter_axis_label(c))
+        return fig
+
+    def _plot_pareto_param_lines(self, configs, metrics, suffix, title, options):
+        """plot_type="line" + options={"pareto_configs": True, "by": "--lam"}: one panel per metric, x = `by`
+        (configs without it at "none", square). Each replicate is averaged over its configs per value, then
+        mean ± SEM error bars over replicates. {"baseline": "none"} subtracts each
+        replicate's "none" value; *_minus_gt metrics / baseline draw y=0 as the reference."""
+        by = options.get("by", "--lam")
+        ys = [_SCATTER_COLUMN_ALIASES.get(m, m) for m in metrics]
+        log = by in ("--lam", "--beta")
+        keys = ["_source_dir", "source_leaf", "pattern"]
+        dfs = _load_configs_runs(configs, self._row_filters, self._bin_specs, self._get_args, self._gt_hd_topologies)
+        dfs = {label: _expand_pareto_configs(d, options.get("exclude_configs", ())) for label, d in dfs.items()}
+        dfs = {label: d for label, d in dfs.items() if not d.empty}
+        if not dfs:
+            raise ValueError(f"No <pattern>_pareto.tsv rows for {[l for l, _ in configs]}")
+        for col in ys:
+            if not any(col in d.columns for d in dfs.values()):
+                raise ValueError(f"{col!r} is not a pareto config column")
+        names = {y: _scatter_axis_label(y.removesuffix("_minus_gt") if options.get("baseline") == "none" else y,
+                                        self._gt_hd_topologies) for y in ys}
+        for y in list(ys):
+            if any(d[y].astype(float).isna().any() for d in dfs.values()):
+                nan_col = f"_nan_{y}"
+                for d in dfs.values():
+                    d[nan_col] = d[y].astype(float).isna().astype(float)
+                ys.append(nan_col)
+                names[nan_col] = "frac configs collapsed\nto all-Null" if y.startswith("viterbi_") else f"frac configs NaN\n{names[y]}"
+        values = sorted({float(v) for d in dfs.values() for v in d[by] if np.isfinite(v) and (v > 0 or not log)})
+        if not values:
+            raise ValueError(f"No config uses {by}")
+        pos = {v: np.log10(v) if log else v for v in values}
+        step = float(np.median(np.diff(list(pos.values())))) if len(values) > 1 else 1.0
+        none_x = min(pos.values()) - 1.5 * step
+        baseline = options.get("baseline") == "none"
+        short = {"--lam": "λ", "--rho": "ρ", "--beta": "β"}.get(by, _strip_flag(by))
+        fig, axs = plt.subplots(len(ys), 1, figsize=(7.5, 3.0 * len(ys)), sharex=True, squeeze=False)
+        axs = axs[:, 0]
+        handles, labels = [], []
+        for i, (label, d) in enumerate(dfs.items()):
+            d = d.assign(_x=[pos.get(float(v), none_x) if np.isfinite(v) and (v > 0 or not log) else none_x for v in d[by]])
+            n_rep = 0
+            for ax, y in zip(axs, ys):
+                dd = d[np.isfinite(d[y].astype(float))].assign(_y=lambda t: t[y].astype(float))
+                rep = dd.groupby(keys + ["_x"], sort=False)["_y"].mean().reset_index()
+                if baseline:
+                    base = rep[rep["_x"] == none_x].set_index(keys)["_y"]
+                    rep = rep.join(base.rename("_b"), on=keys).dropna(subset=["_b"])
+                    rep["_y"] -= rep["_b"]
+                n_rep = max(n_rep, rep.groupby(keys).ngroups)
+                ag = rep.groupby("_x")["_y"].agg(["mean", "sem"]).sort_index()
+                lam = ag[ag.index != none_x]
+                mc = _config_color(i)
+                ax.errorbar(lam.index, lam["mean"], yerr=lam["sem"].fillna(0), color=mc, linewidth=1.8, marker="o",
+                            markersize=4, capsize=3, zorder=3)
+                if none_x in ag.index:
+                    ax.errorbar([none_x], [ag.loc[none_x, "mean"]], yerr=[ag.loc[none_x, "sem"]], color=mc, marker="s",
+                                markersize=5, capsize=3, linewidth=1.5, zorder=3)
+            handles.append(matplotlib.lines.Line2D([], [], color=mc, linewidth=2.2, marker="o"))
+            labels.append(f"{label} (mean ± SEM, n={n_rep} replicates)")
+        handles.append(matplotlib.lines.Line2D([], [], color="gray", marker="s", linestyle=""))
+        labels.append(f"no {short} (configs without {_strip_flag(by)}), mean ± SEM")
+        ref = []
+        for ax, y in zip(axs, ys):
+            if baseline or y.endswith("_minus_gt") and not y.startswith("_nan_"):
+                ax.axhline(0, color="black", linestyle="--", linewidth=1.1, alpha=0.8, zorder=0)
+                ref = True
+            ax.axvline(none_x + 0.75 * step, color="#bbbbbb", linewidth=0.8, zorder=0)
+            ax.grid(alpha=0.25)
+            ax.set_ylabel(f"Δ {names[y]}\nvs no {short}" if baseline else "\n".join(textwrap.wrap(names[y], 26)) if "\n" not in names[y] else names[y], fontsize=9)
+        if ref:
+            handles.append(matplotlib.lines.Line2D([], [], color="black", linestyle="--", linewidth=1.1))
+            labels.append("no " + short if baseline else "ground truth")
+        axs[-1].set_xticks([none_x] + list(pos.values()), ["none"] + [f"{v:g}" for v in values])
+        axs[-1].set_xlabel(_scatter_axis_label(by))
+        _suptitle(fig, _compose_title(suffix, title, f"effect of {_scatter_axis_label(by)} (configs averaged per replicate)"), fontsize=10)
+        _legend_below_axes(fig, handles, labels, ncol=1, fontsize=8)
         return fig
 
     def _row_flag_value(self, source_dir, source_leaf, pattern, report_path, dest):
@@ -3089,6 +3204,22 @@ class CrossRunAnalysis:
         want = {k: v for k, v in self._get_args(Path(run_dir)).items() if k != "all_null"}
         return next((d for d in self._all_leaf_dirs() if self._get_args(d).get("all_null")
                      and {k: v for k, v in self._get_args(d).items() if k != "all_null"} == want), None)
+
+    def _attach_twin_diff(self, d, col, dest, name):
+        if d.empty:
+            return d
+        parts = []
+        for src, g in d.groupby("_source_dir", sort=False):
+            args = self._get_args(Path(src))
+            want = {k: v for k, v in args.items() if k != dest}
+            twin = next((t for t in self._all_leaf_dirs() if bool(self._get_args(t).get(dest)) != bool(args.get(dest))
+                         and {k: v for k, v in self._get_args(t).items() if k != dest} == want), None)
+            if twin is None:
+                raise ValueError(f"no {dest} twin for {src}")
+            other = pd.read_csv(twin / "runs.tsv", sep="\t", usecols=["run_id", col]).set_index("run_id")[col]
+            diff = g[col].astype(float) - g["run_id"].map(other).astype(float)
+            parts.append(g.assign(**{name: diff if args.get(dest) else -diff}))
+        return pd.concat(parts)
 
     def _attach_null_accuracy(self, d):
         if d.empty:
@@ -3399,7 +3530,7 @@ class CrossRunAnalysis:
                             cell_bounds.append(_draw_stat(ax, cfg_idx, dd[metric], colors[label], 1.0, plot_type, errorbar))
                         if plot_type == "violin" and not bounded:
                             _clip_axis_to_whiskers(ax, cell_bounds)
-                metric_part = metric if len(metrics) > 1 else ""
+                metric_part = _scatter_axis_label(metric) if len(metrics) > 1 else ""
                 _suptitle(fig, _compose_title(suffix, metric_part, "by HD bin"), fontsize=12, y=0.995)
                 metric_values = self._metric_by_label(configs, metric)
                 agg_legend_labels = [f"{label} ({metric}={metric_values[label]:.4f})" for label in legend_labels]
@@ -3446,7 +3577,7 @@ class CrossRunAnalysis:
             ax.yaxis.grid(True, linestyle="--", alpha=0.4)
             ax.set_axisbelow(True)
             if isinstance(panel, tuple):
-                ax.set_title(" / ".join(panel), fontsize=9.5)
+                ax.set_title(" / ".join(map(_scatter_axis_label, panel)), fontsize=9.5)
                 bounded = False
                 if _resolve_logy(logy, dfs, panel):
                     ax.set_yscale("log")
@@ -3483,11 +3614,11 @@ class CrossRunAnalysis:
                             xs, ys = zip(*pts)
                             ax.plot(xs, ys, "-", color=panel_colors[m], linewidth=1.3, alpha=0.85, zorder=4)
                 handles = [plt.Rectangle((0, 0), 1, 1, facecolor=panel_colors[m]) for m in panel]
-                ax.legend(handles, panel, loc="best", fontsize=6.5, framealpha=0.85)
+                ax.legend(handles, [_scatter_axis_label(m) for m in panel], loc="best", fontsize=6.5, framealpha=0.85)
             else:
                 metric = panel
                 panel_col = _METRIC_PANEL_COLUMN.get(metric)
-                ax.set_title(metric, fontsize=9.5)
+                ax.set_title(_scatter_axis_label(metric), fontsize=9.5)
                 bounded = False
                 if _resolve_logy(logy, dfs, metric):
                     ax.set_yscale("log")
@@ -3850,7 +3981,7 @@ class CrossRunAnalysis:
                         ax.set_yscale("log")
                     else:
                         bounded = _apply_bounded_yaxis(ax, this_metric)
-                    ax.set_title(this_metric, fontsize=9)
+                    ax.set_title(_scatter_axis_label(this_metric), fontsize=9)
                     cell_bounds = []
                     interp_points = {hv: [] for hv in hue_vals}
                     for bi, bv in enumerate(cell_bar_vals):
@@ -3963,7 +4094,7 @@ class CrossRunAnalysis:
                             if len(pts) > 1:
                                 xs, ys, _ = zip(*pts)
                                 ax.plot(xs, ys, "-", color=interp_color(hv, pts), linewidth=1.3, alpha=0.85, zorder=4)
-            _suptitle(fig, _compose_title(title_suffix, title, metric if len(metrics) > 1 else ""), fontsize=12, y=0.99)
+            _suptitle(fig, _compose_title(title_suffix, title, _scatter_axis_label(metric) if len(metrics) > 1 else ""), fontsize=12, y=0.99)
             # A single subplot's bar categories aren't otherwise labeled
             # anywhere, so the shared axis label carries real information
             # there -- but a multi-subplot grid repeats the same bar
@@ -3973,14 +4104,14 @@ class CrossRunAnalysis:
             # under the whole figure redundant.
             if bar_axis_label and n_rows * n_cols == 1:
                 fig.supxlabel(bar_axis_label, fontsize=9)
-            fig.supylabel(metric, fontsize=9)
+            fig.supylabel(_scatter_axis_label(metric), fontsize=9)
             if pooled_legend or len(leg_vals) > 1 or leg_vals not in ([None], ["(none)"]):
                 hue_metric_values = self._metric_by_axis_value(configs, agg_idx, metric, panel_col)
                 legend_hue_vals = [hv for hv in leg_vals if not pd.isna(hue_metric_values[hv][0])]
                 handles = [plt.Rectangle((0, 0), 1, 1, facecolor=colors[hv]) for hv in legend_hue_vals]
                 if pooled_legend:
                     hue_legend_labels = [
-                        f"all ({metric}={hue_metric_values[hv][0]:.4f}±{hue_metric_values[hv][1]:.4f})"
+                        f"all ({_scatter_axis_label(metric)}={hue_metric_values[hv][0]:.4f}±{hue_metric_values[hv][1]:.4f})"
                         for hv in legend_hue_vals
                     ]
                 else:
@@ -4089,9 +4220,9 @@ class CrossRunAnalysis:
                         ax.set_title(self._axis_title(configs, 1, cv, skip=bi), fontsize=9)
                     if ci == 0 and rv not in (None, "(none)"):
                         ax.set_ylabel(self._axis_title(configs, 2, rv, skip=bi), fontsize=9)
-            _suptitle(fig, _compose_title(title_suffix, metric if len(metrics) > 1 else ""), fontsize=12, y=0.99)
+            _suptitle(fig, _compose_title(title_suffix, _scatter_axis_label(metric) if len(metrics) > 1 else ""), fontsize=12, y=0.99)
             fig.supxlabel("beta (raw; beta' x n_windows)", fontsize=9)
-            fig.supylabel(metric, fontsize=9)
+            fig.supylabel(_scatter_axis_label(metric), fontsize=9)
             if split_dm or len(hue_vals) > 1 or hue_vals not in ([None], ["(none)"]):
                 handles = [matplotlib.lines.Line2D([], [], color=colors[hv]) for hv in hue_vals]
                 labels = [str(hv) for hv in hue_vals]
@@ -4424,11 +4555,11 @@ class CrossRunAnalysis:
                             color = "white" if (v - vmin) / (vmax - vmin or 1) > 0.6 else "black"
                             ax.text(ci + 0.5, ri + 0.5, f"{v:.3f}", ha="center", va="center",
                                      color=color, fontsize=6.5)
-            metric_part = metric if len(metrics) > 1 else ""
+            metric_part = _scatter_axis_label(metric) if len(metrics) > 1 else ""
             _suptitle(fig, _compose_title(title_suffix, metric_part, "by HD bin x alt proportion"), fontsize=11, y=1.0)
-            fig.text(0.5, 0.01, "HD bin (gt_hd)", ha="center", fontsize=8.5)
+            fig.text(0.5, 0.01, "HD bin (ground truth HD)", ha="center", fontsize=8.5)
             fig.text(0.005, 0.5, "alt proportion", va="center", rotation="vertical", fontsize=8.5)
-            fig.colorbar(mesh, ax=axes[0].tolist(), label=metric, fraction=0.05, pad=0.02)
+            fig.colorbar(mesh, ax=axes[0].tolist(), label=_scatter_axis_label(metric), fraction=0.05, pad=0.02)
             fig.subplots_adjust(left=0.09, bottom=0.28, right=0.9, top=0.85, wspace=0.15)
             figs.append(fig)
         return figs
@@ -4901,9 +5032,9 @@ def _color_codes(spec, values):
     return np.array([np.nan if pd.isna(v) else idx.get(str(v), np.nan) for v in values], dtype=float)
 
 
-def _color_of(spec, code):
+def _color_of(spec, code, missing="gray"):
     if spec is None or not np.isfinite(code) or (isinstance(spec["norm"], matplotlib.colors.LogNorm) and code <= 0):
-        return "gray"
+        return missing
     return spec["cmap"](spec["norm"](code))
 
 
@@ -5985,6 +6116,44 @@ def _draw_scatter_marginals(ax, groups, color=None):
             m_ax.spines[sp].set_visible(False)
 
 
+def _draw_param_kde(ax, vals, label, log=False):
+    from mpl_toolkits.axes_grid1 import make_axes_locatable
+    v = np.concatenate([np.asarray(a, dtype=float) for a in vals])
+    w = np.concatenate([np.full(len(a), 1.0 / len(a)) for a in vals])
+    used = np.isfinite(v) & ((v > 0) if log else True)
+    if used.sum() < 2:
+        return
+    unused = 1 - w[used].sum() / w.sum()
+    u = np.log10(v[used]) if log else v[used]
+    wu = w[used] / w[used].sum()
+    top = make_axes_locatable(ax).append_axes("top", size="28%", pad=0.08)
+    lo, hi = u.min(), u.max()
+    pad = 0.1 * (hi - lo or 1)
+    grid = np.linspace(lo - pad, hi + pad, 300)
+    dens = stats.gaussian_kde(u, weights=wu)(grid) if np.ptp(u) > 0 else np.exp(-0.5 * ((grid - lo) / pad) ** 2)
+    gx = 10 ** grid if log else grid
+    top.plot(gx, dens, color="black", linewidth=1)
+    top.fill_between(gx, 0, dens, color="lightgray", alpha=0.6, linewidth=0)
+    top.fill_between(gx, 0, unused * dens, color="red", alpha=0.5, linewidth=0)
+    mu = float(np.sum(wu * u))
+    sd = float(np.sqrt(np.sum(wu * (u - mu) ** 2)))
+    tr = (lambda z: 10 ** z) if log else (lambda z: z)
+    yb = 1.15 * dens.max()
+    top.errorbar([tr(mu)], [yb], xerr=[[tr(mu) - tr(mu - sd)], [tr(mu + sd) - tr(mu)]], fmt="o", color="black", markersize=3,
+                 capsize=3, linewidth=1)
+    top.set_ylim(0, 1.3 * dens.max())
+    if log:
+        top.set_xscale("log")
+    top.set_yticks([])
+    top.tick_params(labelsize=7)
+    top.set_xlabel(label, fontsize=7, labelpad=1)
+    top.xaxis.set_label_position("top")
+    top.xaxis.tick_top()
+    top.text(0.01, 0.95, f"{100 * unused:.0f}% not used", transform=top.transAxes, fontsize=7, ha="left", va="top", color="red")
+    for sp in ("right", "left", "bottom"):
+        top.spines[sp].set_visible(False)
+
+
 def _legend_below_axes(fig, handles, labels, top=0.95, pad_px=6, right=1.0, **kwargs):
     legend = fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0), frameon=False, **kwargs)
     renderer = fig.canvas.get_renderer()
@@ -6388,6 +6557,9 @@ def _report_viterbi_transitions(report_path):
     return int(np.sum(np.diff(np.fromstring(tail[0], dtype=int, sep=",")) != 0))
 
 
+_PARETO_ROW_KEEP = ("subcategory", "merged_category", "branch_length_cu", "anomaly_fraction", "outlier_pct", "fraction_bin", "x_bin", "column", "clade_name")
+
+
 def _expand_pareto_configs(df, exclude=()):
     parts = []
     for _, row in df.drop_duplicates(["_source_dir", "source_leaf", "pattern"]).iterrows():
@@ -6396,12 +6568,38 @@ def _expand_pareto_configs(df, exclude=()):
             continue
         t = t[~t["config"].apply(lambda c: any(e in c for e in exclude))]
         parts.append(pd.DataFrame({
+            **{k: row[k] for k in _PARETO_ROW_KEEP if k in df.columns},
             "run_id": row.run_id, "_source_dir": row["_source_dir"], "source_leaf": row.source_leaf, "pattern": row.pattern,
             "category": row.category, "config": t["config"].values, "report_path": t["report"].values,
             **{f"--{p}": [pd.to_numeric(_config_param(c, p), errors="coerce") for c in t["config"]] for p in ("rho", "beta", "lam")},
             **{c: t[c].values for c in ("viterbi_null_frac", "viterbi_hd", "em_hd", "null_frac", "gt_hd", "score")},
+            **{c: t[c].values if c in t.columns else np.nan for c in ("viterbi_ehd", "gt_ehd", "gt_null_frac", "final")},
             **{m: t[col].values for m, col in _PARETO_TSV_METRICS.items()}}))
-    return pd.concat(parts, ignore_index=True) if parts else df.iloc[:0]
+    if not parts:
+        return df.iloc[:0]
+    out = pd.concat(parts, ignore_index=True)
+    out["viterbi_ehd_minus_gt"] = out["viterbi_ehd"].astype(float) - out["gt_ehd"].astype(float)
+    out["viterbi_null_frac_minus_gt"] = out["viterbi_null_frac"].astype(float) - out["gt_null_frac"].astype(float)
+    return out
+
+
+def _best_pareto_config_rows(df, metric):
+    keys = ["_source_dir", "source_leaf", "pattern"]
+    df = df[np.isfinite(df[metric].astype(float))]
+    target = df.groupby(keys, sort=False)[metric].transform("min" if metric == "fpr" else "max")
+    tied = df[df[metric] == target]
+    g = tied.groupby(keys, sort=False)
+    out = g.head(1).set_index(keys)
+    out["--rho"] = g["--rho"].mean()
+    for p in ("--beta", "--lam"):
+        out[p] = g[p].apply(lambda v: np.exp(np.log(v[v > 0]).mean()) if (v > 0).any() else np.nan)
+    out["n_tied"] = g.size()
+    for p in ("--rho", "--beta", "--lam"):
+        out[f"{p}_vals"] = g[p].apply(lambda v: v.to_numpy(dtype=float))
+    out["--rho_sd"] = g["--rho"].std(ddof=0)
+    for p in ("--beta", "--lam"):
+        out[f"{p}_sd"] = g[p].apply(lambda v: np.log10(v[v > 0]).std(ddof=0) if (v > 0).any() else np.nan)
+    return out.reset_index()
 
 
 def _best_pareto_rows(df, metric):
@@ -6417,21 +6615,25 @@ def _best_pareto_rows(df, metric):
 
     return df.assign(**{metric: df.apply(best, axis=1)})
 _SCATTER_COLUMN_LABELS = {"alt_prop_gt": "ground-truth outlier proportion", "alt_prop_pred": "predicted outlier proportion",
-                          "viterbi_null_frac": "Viterbi null fraction", "--rho": "rho", "--beta": "beta",
+                          "viterbi_null_frac": "Viterbi null fraction", "viterbi_ehd": "Viterbi eHD", "--rho": "rho", "--beta": "beta", "--lam": "λ (repulsion)", "gt_null_frac": "ground-truth null fraction",
+                          "--rho_sd": "SD of rho over tied best configs", "--beta_sd": "SD of log10 beta over tied best configs",
+                          "--lam_sd": "SD of log10 λ over tied best configs",
                           "viterbi_transitions": "Viterbi transitions",
-                          "roc_auc": "ROC-AUC", "f1": "F1", "alt_gt_hd": "gt_hd (ABBA,BABA)",
-                          "dominant_gt_hd": "gt_hd (AABB)",
+                          "roc_auc": "ROC-AUC", "f1": "F1", "alt_gt_hd": "ground truth HD (ABBA,BABA)",
+                          "dominant_gt_hd": "ground truth HD (AABB)", "gt_hd": "ground truth HD",
                           "null_accuracy": "all-Null accuracy", "gt_ehd": "ground-truth eHD",
+                          "viterbi_ehd_minus_gt": "Viterbi eHD − ground-truth eHD",
+                          "viterbi_null_frac_minus_gt": "Viterbi null fraction − ground-truth null fraction",
                           "outlier_pct": "anomaly insertion %", "merged_category": "simulation"}
 
 
 def _scatter_axis_label(col, gt_hd_topologies=None):
     if col == "branch_length_cu":
         return "branch length (CU)"
+    if col == "gt_hd" and gt_hd_topologies:
+        return f"ground truth HD ({','.join(gt_hd_topologies)})"
     if col in _SCATTER_COLUMN_LABELS:
         return _SCATTER_COLUMN_LABELS[col]
-    if col == "gt_hd" and gt_hd_topologies:
-        return f"gt_hd ({','.join(gt_hd_topologies)})"
     return col
 
 

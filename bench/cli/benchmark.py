@@ -53,29 +53,33 @@ RESET = "\033[0m"
 TOTAL_CORE_BUDGET = 80
 
 
-def inner_worker_cap(pending):
+def inner_worker_cap(pending, cores=1):
     if os.environ.get("PHLAG_JOBSERVER"):
-        return min(pending, TOTAL_CORE_BUDGET)
+        return min(pending, max(1, TOTAL_CORE_BUDGET // cores))
     outer_jobs = max(1, int(os.environ.get("PHLAG_BENCH_JOBS", "1")))
-    return min(pending, max(1, TOTAL_CORE_BUDGET // outer_jobs))
+    return min(pending, max(1, TOTAL_CORE_BUDGET // outer_jobs // cores))
 
 
 # bench/cli/run_batch.py's FIFO preloaded with TOTAL_CORE_BUDGET tokens, shared
 # by every sibling benchmark -- each caster/phlag subprocess holds one token,
 # so cores freed by a finished run go to whichever run still has work.
 @contextlib.contextmanager
-def core_token():
+def core_token(n=1):
     path = os.environ.get("PHLAG_JOBSERVER")
     if not path:
         yield
         return
     fd = os.open(path, os.O_RDWR)
     try:
-        os.read(fd, 1)
+        with open(f"{path}.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            got = 0
+            while got < n:
+                got += len(os.read(fd, n - got))
         try:
             yield
         finally:
-            os.write(fd, b"+")
+            os.write(fd, b"+" * n)
     finally:
         os.close(fd)
 
@@ -2378,6 +2382,7 @@ PHLAG_ARG_SPECS = [
     ("double_variance_init", "--double-variance-init", True),
     ("floor_fix", "--floor-fix", "bool"),
     ("eig_floor", "--eig-floor", "bool"),
+    ("ehd", "--ehd", True),
     ("no_floor", "--no-floor", True),
     ("null_majority", "--null-majority", "tristate"),
     ("repulsion_optimizer", "--repulsion-optimizer", False),
@@ -2476,7 +2481,7 @@ def _build_forward_args(args, specs):
             tokens.append(flag if value else "--no-" + flag.lstrip("-"))
         elif is_store_true == "optional":
             if flag == "--pareto" and value:
-                tokens += [flag] + {True: ["em-hmm"]}.get(value, [str(value)])
+                tokens += [flag] + ([] if value is True else [str(value)])
             elif value:
                 tokens += [flag] if value is True else [flag, str(value)]
         elif is_store_true:
@@ -2653,6 +2658,10 @@ def _build_parser():
         help="Forwarded to phlag's --eig-floor/--no-eig-floor (repulsion only; default: on).",
     )
     parser.add_argument(
+        "--ehd", dest="ehd", action="store_true",
+        help="Forwarded to phlag's --ehd (repulsion only).",
+    )
+    parser.add_argument(
         "--no-floor", dest="no_floor", action="store_true",
         help="Forwarded to phlag's --no-floor.",
     )
@@ -2670,9 +2679,14 @@ def _build_parser():
         help="Forwarded to phlag's --annealing.",
     )
     phlag_group.add_argument(
+        "--pareto-jobs", dest="pareto_jobs", type=int, default=8,
+        help="Bare --pareto: cores per locus, one single-threaded worker per config (forwarded as phlag --pareto-jobs); "
+             "TOTAL_CORE_BUDGET // this loci run at once.",
+    )
+    phlag_group.add_argument(
         "--pareto", dest="pareto", nargs="?", const=True, default=False, choices=("em", "transition", "hmm"),
-        help="Forwarded to phlag's --pareto (bare -> 'em-hmm', hmm -> bare). Bare: per-locus preset sweep -> <pattern>_pareto.png/.tsv next to each report "
-             "(sweep configs' reports in <label>/ subdirs, not summarized). em/transition/hmm: per locus, only the chosen "
+        help="Forwarded to phlag's --pareto. Bare: per-locus ext-avg sweep -> <pattern>_pareto.tsv next to each report (no plot); "
+             "pareto/ leaf = per-locus max Viterbi eHD - null_frac config (its report in <label>/). em/transition/hmm: per locus, only the chosen "
              "preset fit is reported; path segment 'pareto-<mode>'.",
     )
     phlag_group.add_argument(
@@ -2777,8 +2791,9 @@ def parse_arguments(argv=None):
         args.step_size = args.window_size
     if args.site is None:
         args.site = not args.pair
-    if "repulsion" not in (args.null_emission_parameterization, args.alt_emission_parameterization):
+    if not args.pareto and "repulsion" not in (args.null_emission_parameterization, args.alt_emission_parameterization):
         args.eig_floor = False
+        args.ehd = False
     if args.sweep is not None:
         args.sweep = _resolve_sweep_spec(args.sweep, parser, args.explicit_dests)
     return args
@@ -2989,12 +3004,11 @@ def discover_work_items(sim_root):
             incomplete.append(f"[skip] {rel_path}: incomplete ({mapping_reason})")
             continue
         concat_dir = leaf_dir / "concat"
-        fasta_paths = sorted(
-            p for p in concat_dir.glob("*.fa")
-            if p.is_file() and p.stem in DEFAULT_CONCAT_PATTERNS
-        ) if concat_dir.is_dir() else []
+        fasta_paths = [concat_dir / f"{p}.fa" for p in DEFAULT_CONCAT_PATTERNS
+                       if (concat_dir / f"{p}.fa").is_file() or any(concat_dir.glob(f"*{p}.fa.zst"))
+                       ] if concat_dir.is_dir() else []
         if not fasta_paths:
-            incomplete.append(f"[skip] {rel_path}: incomplete (missing default-pattern concat/*.fa)")
+            incomplete.append(f"[skip] {rel_path}: incomplete (missing default-pattern concat FASTAs)")
             continue
         work_items += [(leaf_dir, rel_path, fasta_path) for fasta_path in fasta_paths]
     return work_items, incomplete
@@ -3130,7 +3144,12 @@ def run_all(args, sim_root, out_dir):
         report_path = get_expected_report_path(
             fasta_path, leaf_dir, base_override=report_base_override
         )
+        if not scores_path.exists() and not fasta_path.is_file():
+            incomplete.append(f"[skip] {rel_path}/{fasta_path.stem}: no scores.tsv and no {fasta_path.name} to run caster on")
+            print(incomplete[-1])
+            continue
         items.append((rel_path, fasta_path, scores_path, report_path))
+    skipped_incomplete = len(incomplete)
 
     # Phase 1: caster, run in parallel (one worker per pending item, capped
     # at the machine's core count) over every item still missing scores.tsv.
@@ -3185,16 +3204,25 @@ def run_all(args, sim_root, out_dir):
         src = src.with_name(f"{src.stem}_pareto.tsv")
         return ["--pareto-fits", str(src)] if src.exists() else []
 
+    pareto_labels = None
+    if args.pareto is True:
+        from phlag.phlag import PARETO_EXT_PRESET, add_pareto_preset, pareto_configs, split_pareto_flag, _silenced
+        with _silenced():
+            pareto_labels = {lab for lab, _ in pareto_configs(add_pareto_preset(split_pareto_flag(["scores.tsv", "--bench"] + phlag_forward_args)[1], PARETO_EXT_PRESET), full=True)}
+
+    phlag_cores = args.pareto_jobs if args.pareto is True else 1
+
     def run_phlag_item(item):
         rel_path, fasta_path, scores_path, report_path = item
-        with core_token():
+        with core_token(phlag_cores):
             ok, out = run_step(
                 [sys.executable, "-m", "phlag.phlag", str(scores_path)]
                 + ["--output-base", report_base_override, "--bench"]
                 + phlag_forward_args
                 + (["-o", str(report_path)] if args.pareto else [])
                 + pinned_ws_args(scores_path)
-                + pareto_fits_args(report_path),
+                + pareto_fits_args(report_path)
+                + (["--pareto-jobs", str(phlag_cores)] if args.pareto is True else []),
                 "phlag",
                 cwd=str(snapshot_root), env=snapshot_env,
             )
@@ -3204,7 +3232,7 @@ def run_all(args, sim_root, out_dir):
     for item in items:
         rel_path, fasta_path, scores_path, report_path = item
         pattern_rel = f"{rel_path}/{fasta_path.stem}"
-        if report_path.exists() and not (args.pareto is True and not report_path.with_name(f"{report_path.stem}_pareto.tsv").exists()):
+        if report_path.exists() and not (args.pareto is True and not pareto_tsv_complete(report_path, pareto_labels)):
             skipped_present += 1
         elif not scores_path.exists():
             msg = f"{pattern_rel}: scores.tsv missing (caster failed above), skipping phlag"
@@ -3217,7 +3245,7 @@ def run_all(args, sim_root, out_dir):
     progress.update(len(items) - len(pending_phlag))
     report_progress(len(items) + progress.n, 2 * len(items))
     if pending_phlag:
-        workers = inner_worker_cap(len(pending_phlag))
+        workers = inner_worker_cap(len(pending_phlag), phlag_cores)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for item, ok, out in pool.map(run_phlag_item, pending_phlag):
                 rel_path, fasta_path, scores_path, report_path = item
@@ -3479,7 +3507,9 @@ def finished_with_same_args(args, out_dir):
     defaults["shuffle_null"] = False
     if args.pareto is True:
         current.pop("pareto")
-        if not (out_dir / "pareto").is_dir():
+        if _read_args_json(out_dir / "pareto" / "args.json").get("pareto_final") != PARETO_FINAL:
+            return False
+        if not all(_pareto_tsv_has_final(t) for t in (out_dir / "reports").rglob("*_pareto.tsv")):
             return False
     return all(recorded.get(dest, defaults[dest]) == value for dest, value in current.items())
 
@@ -3495,13 +3525,34 @@ def claim_run_dir(out_dir):
     return lock
 
 
+PARETO_FINAL = "ehd-null"
+
+
+def _pareto_tsv_has_final(tsv):
+    with open(tsv) as f:
+        return "final" in f.readline().rstrip("\n").split("\t")
+
+
+def pareto_tsv_complete(report_path, labels):
+    import pandas as pd
+
+    tsv = report_path.with_name(f"{report_path.stem}_pareto.tsv")
+    if not tsv.exists():
+        return False
+    df = pd.read_csv(tsv, sep="\t")
+    return "final" in df and set(df["config"]) == labels
+
+
 def best_pareto_report(report_path):
     import pandas as pd
 
     pareto_tsv = report_path.with_name(f"{report_path.stem}_pareto.tsv")
     if not pareto_tsv.exists():
         return None
-    best = pd.read_csv(pareto_tsv, sep="\t").sort_values("score", ascending=False, na_position="last", kind="stable")
+    df = pd.read_csv(pareto_tsv, sep="\t")
+    if "final" in df:
+        df = df[df["report"].fillna("") != ""]
+    best = df.sort_values("final" if "final" in df else "score", ascending=False, na_position="last", kind="stable")
     return pathlib.Path(best["report"].iloc[0]), best["config"].iloc[0]
 
 
@@ -3527,7 +3578,9 @@ def summarize_pareto(stats, out_dir, dest_dir=None):
     runs_path, _ = best_stats.write_tables(dest_dir)
     compute_analysis(runs_path)
     (dest_dir / "args.json").write_text(
-        json.dumps({**_read_args_json(out_dir / "args.json"), "pareto": True}, indent=2, default=str) + "\n")
+        json.dumps({**_read_args_json(out_dir / "args.json"), "pareto": True,
+                    **({"pareto_final": PARETO_FINAL} if all(_pareto_tsv_has_final(t) for t in (out_dir / "reports").rglob("*_pareto.tsv")) else {})},
+                   indent=2, default=str) + "\n")
     print(f"Wrote pareto max:     {dest_dir} ({len(best_stats.runs)} reports; top configs: "
           + ", ".join(f"{c} x{n}" for c, n in chosen.most_common(3)) + ")")
 
