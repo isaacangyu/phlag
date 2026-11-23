@@ -2967,7 +2967,8 @@ class CrossRunAnalysis:
         sideways) histograms with mean line and ±std band. {"pareto_configs": True,
         "best_config": "f1"} keeps each run's best <pattern>_pareto.tsv config by that metric ("final" = eHD − null frac pick);
         color --rho/--beta/--lam: red = param unused; ties → mean rho, geometric mean beta/lam
-        over tied configs having the param (x/y from the first tied row)."""
+        over tied configs having the param (x/y from the first tied row). {"pareto_configs": True, "em_nan": True}
+        keeps only configs whose EM hit NaN; in-axes text counts those collapsed to all-Null in HMM."""
         kind = "violin" if violin else "scatter"
         if len(metrics) != 2 or any(isinstance(m, tuple) for m in metrics):
             raise ValueError(f"plot_type={kind!r} takes metrics=[x, y], got {metrics}")
@@ -2981,6 +2982,14 @@ class CrossRunAnalysis:
             best = options.get("best_config")
             if best:
                 dfs = {label: _best_pareto_config_rows(d, best) if not d.empty else d for label, d in dfs.items()}
+            if options.get("em_nan"):
+                em_nan = {}
+                for label, d in list(dfs.items()):
+                    div = d[d["diverged"].astype(bool)] if not d.empty else d
+                    fin = np.isfinite(div[x].astype(float)) & np.isfinite(div[y].astype(float))
+                    em_nan[label] = (len(d), len(div), int((~fin).sum()), div["run_id"].nunique() if len(div) else 0,
+                                     d["run_id"].nunique() if len(d) else 0)
+                    dfs[label] = div
         if "viterbi_transitions" in {x, y, c}:
             for d in dfs.values():
                 if not d.empty:
@@ -3014,9 +3023,10 @@ class CrossRunAnalysis:
             spec["norm"] = matplotlib.colors.Normalize(-lim, lim)
         missing = "red" if options.get("pareto_configs") and c in ("--rho", "--beta", "--lam", "--rho_sd", "--beta_sd", "--lam_sd") else "gray"
         best = options.get("pareto_configs") and options.get("best_config")
-        kde_col = f"{c}_vals" if best and c in ("--rho", "--beta", "--lam") else None
+        kde_param = c in ("--rho", "--beta", "--lam")
+        kde_col = (f"{c}_vals" if kde_param else c) if best and c and not (spec and spec["cats"] is not None) else None
         kde = {}
-        best_desc = best and ("— best config per replicate" + (f", colored by {'mean ' if kde_col else ''}{_scatter_axis_label(c)}" if c else "")
+        best_desc = best and ("— best config per replicate" + (f", colored by {'mean ' if kde_param else ''}{_scatter_axis_label(c)}" if c else "")
                               + (" (red = not used)" if missing == "red" else ""))
         facet = options.get("facet")
         if facet and not any(facet in d.columns for d in dfs.values()):
@@ -3054,12 +3064,20 @@ class CrossRunAnalysis:
                 ax.scatter(xs, d[y], s=10, alpha=0.5 if not diff_flag else 0.8, c=colors, linewidths=0.3 if diff_flag else 0,
                            edgecolors="#999999", marker="os^vD<>"[i % 7] if spec else "o", zorder=2)
                 if kde_col and kde_col in d.columns:
-                    kde.setdefault(id(ax), (ax, []))[1].extend(d[kde_col])
+                    kde.setdefault(id(ax), (ax, [], [], []))[1].extend(d[kde_col] if kde_param else [[float(v)] for v in d[kde_col]])
+                    kde[id(ax)][2].extend(xs)
+                    kde[id(ax)][3].extend(d[y].astype(float))
                 rho = stats.spearmanr(d[x], d[y]).correlation if len(d) > 2 else np.nan
                 rhos.append((rho, len(d)))
                 pts.append(d[[x, y]].astype(float))
                 marg.setdefault(id(ax), (ax, []))[1].append((i, xs, d[y].astype(float).to_numpy()))
-                if not best_desc:
+                if options.get("em_nan") and facet is None:
+                    tot, ndiv, ncol, rdiv, rtot = em_nan[label]
+                    ax.text(0.02, 0.98 - 0.16 * i, f"{ndiv}/{tot} configs hit NaN in EM ({rdiv}/{rtot} replicates)\n"
+                            f"{ncol} collapsed to all-Null in HMM (not shown)\n{ndiv - ncol} kept a Viterbi Outlier (shown)",
+                            transform=ax.transAxes, fontsize=8, va="top", color="black" if spec else _config_color(i),
+                            bbox=dict(facecolor="white", alpha=0.7, edgecolor="none", pad=1.5), zorder=5)
+                elif not best_desc:
                     ax.text(0.02, 0.98 - 0.06 * i, f"Spearman ρ={rho:.2f}, n={len(d)}", transform=ax.transAxes,
                             fontsize=8, va="top", color="black" if spec else _config_color(i),
                             bbox=dict(facecolor="white", alpha=0.7, edgecolor="none", pad=1.5), zorder=5)
@@ -3088,8 +3106,8 @@ class CrossRunAnalysis:
             ax.grid(alpha=0.25)
             if facet is not None:
                 ax.set_title(f"{_ROW_AXIS_TITLE_PREFIX.get(facet, facet)} {_row_axis_display(facet, fv)}", fontsize=9)
-        for ax, vals in kde.values():
-            _draw_param_kde(ax, vals, _scatter_axis_label(c), log=c != "--rho")
+        for ax, vals, kxs, kys in kde.values():
+            _draw_param_kde(ax, vals, kxs, kys, _scatter_axis_label(c), log=kde_param and c != "--rho", show_unused=kde_param)
         if options.get("marginals") and not violin:
             for ax, groups in marg.values():
                 _draw_scatter_marginals(ax, groups, None if spec is None else "black")
@@ -3105,7 +3123,7 @@ class CrossRunAnalysis:
                       spec["cats"], title=_scatter_axis_label(c), fontsize=7, title_fontsize=8, loc="best")
         _suptitle(fig, _compose_title(suffix, title, f"{_scatter_axis_label(y, self._gt_hd_topologies)} vs "
                                                      f"{_scatter_axis_label(x, self._gt_hd_topologies)} "
-                                                     + (best_desc or "(Spearman ρ)")), fontsize=10)
+                                                     + (best_desc or ("— EM-NaN configs (last finite params)" if options.get("em_nan") else "(Spearman ρ)"))), fontsize=10)
         _legend_below_axes(fig, handles, labels, ncol=1, fontsize=8, right=right)
         if bar:
             top, bottom = axs[0][-1].get_position().y1, axs[-1][-1].get_position().y0
@@ -3173,7 +3191,7 @@ class CrossRunAnalysis:
             handles.append(matplotlib.lines.Line2D([], [], color=mc, linewidth=2.2, marker="o"))
             labels.append(f"{label} (mean ± SEM, n={n_rep} replicates)")
         handles.append(matplotlib.lines.Line2D([], [], color="gray", marker="s", linestyle=""))
-        labels.append(f"no {short} (configs without {_strip_flag(by)}), mean ± SEM")
+        labels.append(f"no {short}: mean ± SEM over configs without {short}" + (" (no repulsion)" if by == "--lam" else ""))
         ref = []
         for ax, y in zip(axs, ys):
             if baseline or y.endswith("_minus_gt") and not y.startswith("_nan_"):
@@ -6116,7 +6134,7 @@ def _draw_scatter_marginals(ax, groups, color=None):
             m_ax.spines[sp].set_visible(False)
 
 
-def _draw_param_kde(ax, vals, label, log=False):
+def _draw_param_kde(ax, vals, xs, ys, label, log=False, show_unused=True):
     from mpl_toolkits.axes_grid1 import make_axes_locatable
     v = np.concatenate([np.asarray(a, dtype=float) for a in vals])
     w = np.concatenate([np.full(len(a), 1.0 / len(a)) for a in vals])
@@ -6125,33 +6143,60 @@ def _draw_param_kde(ax, vals, label, log=False):
         return
     unused = 1 - w[used].sum() / w.sum()
     u = np.log10(v[used]) if log else v[used]
-    wu = w[used] / w[used].sum()
-    top = make_axes_locatable(ax).append_axes("top", size="28%", pad=0.08)
-    lo, hi = u.min(), u.max()
-    pad = 0.1 * (hi - lo or 1)
-    grid = np.linspace(lo - pad, hi + pad, 300)
-    dens = stats.gaussian_kde(u, weights=wu)(grid) if np.ptp(u) > 0 else np.exp(-0.5 * ((grid - lo) / pad) ** 2)
-    gx = 10 ** grid if log else grid
-    top.plot(gx, dens, color="black", linewidth=1)
-    top.fill_between(gx, 0, dens, color="lightgray", alpha=0.6, linewidth=0)
-    top.fill_between(gx, 0, unused * dens, color="red", alpha=0.5, linewidth=0)
-    mu = float(np.sum(wu * u))
-    sd = float(np.sqrt(np.sum(wu * (u - mu) ** 2)))
+    wu = w[used]
     tr = (lambda z: 10 ** z) if log else (lambda z: z)
-    yb = 1.15 * dens.max()
-    top.errorbar([tr(mu)], [yb], xerr=[[tr(mu) - tr(mu - sd)], [tr(mu + sd) - tr(mu)]], fmt="o", color="black", markersize=3,
-                 capsize=3, linewidth=1)
-    top.set_ylim(0, 1.3 * dens.max())
-    if log:
-        top.set_xscale("log")
-    top.set_yticks([])
-    top.tick_params(labelsize=7)
-    top.set_xlabel(label, fontsize=7, labelpad=1)
-    top.xaxis.set_label_position("top")
-    top.xaxis.tick_top()
-    top.text(0.01, 0.95, f"{100 * unused:.0f}% not used", transform=top.transAxes, fontsize=7, ha="left", va="top", color="red")
-    for sp in ("right", "left", "bottom"):
-        top.spines[sp].set_visible(False)
+    div = make_axes_locatable(ax)
+    top = div.append_axes("top", size="28%", pad=0.08, sharex=ax)
+    side = div.append_axes("right", size="28%", pad=0.08, sharey=ax)
+    for m_ax, coord, horiz in ((top, xs, False), (side, ys, True)):
+        t_all = np.concatenate([np.full(len(a), c) for a, c in zip(vals, coord)])
+        t = t_all[used]
+        g = np.linspace(t_all.min(), t_all.max(), 120)
+        bw = 1.06 * (np.std(t_all) or 1) * len(np.unique(t_all)) ** -0.2
+        k_all = np.exp(-0.5 * ((g[:, None] - t_all[None, :]) / bw) ** 2) * w[None, :]
+        frac = (k_all[:, ~used].sum(1)) / k_all.sum(1)
+        k = k_all[:, used]
+        k /= k.sum(1, keepdims=True)
+        cm = k @ u
+        cs = np.sqrt(np.maximum(k @ u ** 2 - cm ** 2, 0))
+        tw = (m_ax.twiny() if horiz else m_ax.twinx()) if show_unused else None
+        if tw is None:
+            pass
+        elif horiz:
+            tw.plot(frac, g, color="red", linewidth=1)
+            tw.set_xlim(0, 1)
+            tw.set_xticks([])
+        else:
+            tw.plot(g, frac, color="red", linewidth=1)
+            tw.set_ylim(0, 1)
+            tw.set_yticks([0, 0.5, 1])
+            tw.set_ylabel("not used", fontsize=6.5, color="red", labelpad=1)
+        if tw is not None:
+            tw.tick_params(labelsize=6, colors="red")
+            tw.set_zorder(m_ax.get_zorder() - 1)
+            m_ax.patch.set_visible(False)
+            for sp in ("top", "right", "left", "bottom"):
+                tw.spines[sp].set_visible(False)
+        if horiz:
+            m_ax.fill_betweenx(g, tr(cm - cs), tr(cm + cs), color="lightgray", alpha=0.6, linewidth=0)
+            m_ax.plot(tr(cm), g, color="black", linewidth=1)
+            m_ax.set_xlabel(label, fontsize=7, labelpad=1)
+            m_ax.tick_params(labelleft=False, labelsize=6.5)
+            if log:
+                m_ax.set_xscale("log")
+        else:
+            m_ax.fill_between(g, tr(cm - cs), tr(cm + cs), color="lightgray", alpha=0.6, linewidth=0)
+            m_ax.plot(g, tr(cm), color="black", linewidth=1)
+            m_ax.set_ylabel(label, fontsize=7)
+            m_ax.tick_params(labelbottom=False, labelsize=6.5)
+            if log:
+                m_ax.set_yscale("log")
+        m_ax.grid(alpha=0.25)
+        for sp in ("top", "right"):
+            m_ax.spines[sp].set_visible(False)
+    if show_unused:
+        top.text(0.01, 0.95, f"red: frac not used", transform=top.transAxes, fontsize=7, ha="left", va="top", color="red")
+    top.text(0.99, 0.95, "gray: mean ± SD", transform=top.transAxes, fontsize=6.5, ha="right", va="top")
 
 
 def _legend_below_axes(fig, handles, labels, top=0.95, pad_px=6, right=1.0, **kwargs):
@@ -6574,6 +6619,7 @@ def _expand_pareto_configs(df, exclude=()):
             **{f"--{p}": [pd.to_numeric(_config_param(c, p), errors="coerce") for c in t["config"]] for p in ("rho", "beta", "lam")},
             **{c: t[c].values for c in ("viterbi_null_frac", "viterbi_hd", "em_hd", "null_frac", "gt_hd", "score")},
             **{c: t[c].values if c in t.columns else np.nan for c in ("viterbi_ehd", "gt_ehd", "gt_null_frac", "final")},
+            "diverged": t["diverged"].fillna(False).astype(bool).values if "diverged" in t.columns else False,
             **{m: t[col].values for m, col in _PARETO_TSV_METRICS.items()}}))
     if not parts:
         return df.iloc[:0]

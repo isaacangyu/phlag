@@ -2684,10 +2684,11 @@ def _build_parser():
              "TOTAL_CORE_BUDGET // this loci run at once.",
     )
     phlag_group.add_argument(
-        "--pareto", dest="pareto", nargs="?", const=True, default=False, choices=("em", "transition", "hmm"),
+        "--pareto", dest="pareto", nargs="?", const=True, default=False, choices=("em", "transition", "hmm", "oracle"),
         help="Forwarded to phlag's --pareto. Bare: per-locus ext-avg sweep -> <pattern>_pareto.tsv next to each report (no plot); "
              "pareto/ leaf = per-locus max Viterbi eHD - null_frac config (its report in <label>/). em/transition/hmm: per locus, only the chosen "
-             "preset fit is reported; path segment 'pareto-<mode>'.",
+             "preset fit is reported; path segment 'pareto-<mode>'. oracle: per locus, the max-F1 config of the parent run's bare sweep "
+             "(<pattern>_pareto.tsv; only that config is fit), else a full ext-avg sweep; path segment 'pareto-oracle'.",
     )
     phlag_group.add_argument(
         "--mu", dest="lm_damping", type=float, default=1.0,
@@ -3196,12 +3197,17 @@ def run_all(args, sim_root, out_dir):
     from phlag.phlag import pinned_ws_args
 
     def pareto_fits_args(report_path):
-        if not isinstance(args.pareto, str):
+        if not isinstance(args.pareto, str) and args.pareto is not True:
             return []
         reports = (out_dir / "reports").resolve()
         rel = pathlib.Path(report_path).resolve().relative_to(reports)
-        src = (out_dir.parent / "reports" / rel).resolve()
+        src_reports = out_dir / "pareto-oracle" / "reports" if args.pareto is True else out_dir.parent / "reports"
+        src = (src_reports / rel).resolve()
         src = src.with_name(f"{src.stem}_pareto.tsv")
+        if args.pareto is True:
+            import pandas as pd
+            if not src.exists() or "final" not in (d := pd.read_csv(src, sep="\t")) or not pareto_labels <= set(d["config"]):
+                return []
         return ["--pareto-fits", str(src)] if src.exists() else []
 
     pareto_labels = None
@@ -3210,11 +3216,13 @@ def run_all(args, sim_root, out_dir):
         with _silenced():
             pareto_labels = {lab for lab, _ in pareto_configs(add_pareto_preset(split_pareto_flag(["scores.tsv", "--bench"] + phlag_forward_args)[1], PARETO_EXT_PRESET), full=True)}
 
-    phlag_cores = args.pareto_jobs if args.pareto is True else 1
+    def full_sweep(report_path):
+        return args.pareto in (True, "oracle") and not pareto_fits_args(report_path)
 
     def run_phlag_item(item):
         rel_path, fasta_path, scores_path, report_path = item
-        with core_token(phlag_cores):
+        sweep = full_sweep(report_path)
+        with core_token(args.pareto_jobs if sweep else 1):
             ok, out = run_step(
                 [sys.executable, "-m", "phlag.phlag", str(scores_path)]
                 + ["--output-base", report_base_override, "--bench"]
@@ -3222,7 +3230,7 @@ def run_all(args, sim_root, out_dir):
                 + (["-o", str(report_path)] if args.pareto else [])
                 + pinned_ws_args(scores_path)
                 + pareto_fits_args(report_path)
-                + (["--pareto-jobs", str(phlag_cores)] if args.pareto is True else []),
+                + (["--pareto-jobs", str(args.pareto_jobs)] if sweep else []),
                 "phlag",
                 cwd=str(snapshot_root), env=snapshot_env,
             )
@@ -3245,7 +3253,7 @@ def run_all(args, sim_root, out_dir):
     progress.update(len(items) - len(pending_phlag))
     report_progress(len(items) + progress.n, 2 * len(items))
     if pending_phlag:
-        workers = inner_worker_cap(len(pending_phlag), phlag_cores)
+        workers = inner_worker_cap(len(pending_phlag), args.pareto_jobs if any(full_sweep(it[3]) for it in pending_phlag) else 1)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for item, ok, out in pool.map(run_phlag_item, pending_phlag):
                 rel_path, fasta_path, scores_path, report_path = item
