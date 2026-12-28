@@ -10,8 +10,9 @@ import tempfile
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib import patheffects
 import seaborn as sns
-from scipy.stats import norm, expon, laplace, skew
+from scipy.stats import norm, expon, laplace, skew, kurtosis
 
 def format_val(val):
     """
@@ -581,6 +582,17 @@ def is_plot_only_argv(raw_argv):
     return saw_plot_flag
 
 
+def missing_locus_fasta(spec):
+    from .utils import _locus_node_dirs
+    parts = pathlib.PurePath(str(spec)).parts
+    if len(parts) != 4 or not re.fullmatch(r'\d+-\d+(?:[;_,]\d+-\d+)*', parts[3]):
+        return None
+    for d in _locus_node_dirs(*parts[:3]):
+        if (d / "concat").is_dir():
+            return d.resolve() / "concat" / f"{parts[3]}.fa"
+    return None
+
+
 def exit_if_compressed_fasta(fasta_path):
     from .utils import resolve_locus_spec
     fasta_path = pathlib.Path(fasta_path)
@@ -630,12 +642,17 @@ def qq_dists(plots):
     return list(dict.fromkeys("dexp" if p == "qq" else p[3:] for p in plots or () if p == "qq" or p.startswith("qq-")))
 
 
+def plot_is_current(path):
+    path = pathlib.Path(path)
+    return path.exists() and path.stat().st_mtime >= pathlib.Path(__file__).stat().st_mtime
+
+
 def missing_plots(plots, out_dir):
-    return [p for p in plots or () if not (pathlib.Path(out_dir) / f"{'qq-dexp' if p == 'qq' else p}.png").exists()]
+    return [p for p in plots or () if not plot_is_current(pathlib.Path(out_dir) / f"{'qq-dexp' if p == 'qq' else p}.png")]
 
 
 class CasterPlotter:
-    def __init__(self, scores_file, distribution='gaussian', data_dir=None, plot_scores=True, plot_dist=False, plot_correlation=False, plot_topology_pairs=False, plot_quartet_counts=False, plot_sums=False, plot_ecdf=False, plot_qq=(), locus_pattern=None):
+    def __init__(self, scores_file, distribution='gaussian', data_dir=None, plot_scores=True, plot_dist=False, plot_correlation=False, plot_topology_pairs=False, plot_quartet_counts=False, plot_sums=False, plot_ecdf=False, plot_moments=False, plot_qq=(), locus_pattern=None):
         self.scores_file = scores_file
         self.distribution = distribution
         self.data_dir = data_dir if data_dir is not None else str(pathlib.Path(scores_file).parent)
@@ -699,6 +716,8 @@ class CasterPlotter:
                 self.plot_sums()
             if plot_ecdf:
                 self.plot_ecdf()
+            if plot_moments:
+                self.plot_moments()
             for dist in plot_qq or ():
                 self.plot_qq(dist)
 
@@ -784,6 +803,17 @@ class CasterPlotter:
                 curr_pos_bp = end_pos
             ax.axvline(x=curr_pos_bp, color='gray', linestyle='--', alpha=0.7, linewidth=1.2)
 
+    @classmethod
+    def _auto_yscale(cls, ax, scores):
+        finite = scores[np.isfinite(scores)]
+        nonzero = np.abs(finite[finite != 0])
+        if not cls._needs_log_scale(nonzero):
+            return
+        if (finite < 0).any():
+            ax.set_yscale('symlog', linthresh=10 ** np.floor(np.log10(nonzero.min())), linscale=0.5)
+        else:
+            ax.set_yscale('log')
+
     @staticmethod
     def _needs_log_scale(values, ratio_threshold=100.0):
         """
@@ -864,6 +894,46 @@ class CasterPlotter:
 
         return avg_cols, rename_map
 
+    def _scatter_title(self, pattern):
+        parts = pathlib.Path(self.scores_file).parts
+        cats = [i for i, p in enumerate(parts) if p in ('admixture', '10X', 'recombination')]
+        if not pattern or not cats or cats[-1] + 2 >= len(parts):
+            return f'{pattern}: {self.gene_name}' if pattern else self.gene_name
+        i = cats[-1]
+        has_sub = parts[i + 1] in ('up', 'down', 'low', 'high')
+        change = f'{parts[i]} {parts[i + 1]}' if has_sub else parts[i]
+        node = parts[i + 2 if has_sub else i + 1].split('_')[0]
+        node = node if node.startswith('N') else f'N{node}'
+        return f'{node} | Anomaly inserted at {pattern}% | {change}'
+
+    @staticmethod
+    def _plot_topology_means(ax, df, cols, palette, bandwidth=0.02, max_bins=500):
+        colors = palette or dict(zip(cols, sns.color_palette(n_colors=len(cols))))
+        drawn = False
+        for col in cols:
+            pos = df['pos'].to_numpy(dtype=float)
+            vals = df[col].to_numpy(dtype=float)
+            ok = np.isfinite(pos) & np.isfinite(vals)
+            pos, vals = pos[ok], vals[ok]
+            if len(np.unique(pos)) < 3:
+                continue
+            lo, hi = pos.min(), pos.max()
+            n_bins = min(max_bins, len(np.unique(pos)))
+            idx = np.minimum(((pos - lo) / (hi - lo) * n_bins).astype(int), n_bins - 1)
+            counts = np.bincount(idx, minlength=n_bins)
+            keep = counts > 0
+            counts = counts[keep]
+            centers = np.bincount(idx, weights=pos, minlength=n_bins)[keep] / counts
+            means = np.bincount(idx, weights=vals, minlength=n_bins)[keep] / counts
+            grid = np.linspace(lo, hi, max_bins)
+            h = max(bandwidth * (hi - lo), np.median(np.diff(centers)))
+            weights = np.exp(-0.5 * ((grid[:, None] - centers) / h) ** 2) * counts
+            ax.plot(grid, weights @ means / weights.sum(axis=1), color=colors[col], linewidth=2, zorder=4,
+                    path_effects=[patheffects.Stroke(linewidth=3.5, foreground='white'), patheffects.Normal()])
+            drawn = True
+        if drawn:
+            ax.plot([], [], color='dimgray', linewidth=2, label='Local mean')
+
     def plot_topology_scatter(self):
         avg_cols, rename_map = self.resolve_topology_columns(self.df)
 
@@ -871,55 +941,41 @@ class CasterPlotter:
             print("No matching topology columns found to scatter plot.")
             return
 
-        plt.figure(figsize=(12, 6))
-
         renamed_df = self.df.rename(columns=rename_map)
         clean_cols = [rename_map.get(c, c) for c in avg_cols]
-
-        melted_df = renamed_df.melt(id_vars=['pos'], value_vars=clean_cols,
-                                 var_name='Topology', value_name='Score')
 
         # self.topo_colors is keyed by ABBA/BABA/AABB only -- an ILR-transformed
         # file's clean_cols are 'c*ILR1'/'c*ILR2' (resolve_topology_columns
         # doesn't rename those, no ABBA/BABA/AABB substring to match), so
         # seaborn's palette= would KeyError on an unrecognized hue level.
-        palette = self.topo_colors if set(clean_cols) <= set(self.topo_colors) else None
-        sns.scatterplot(data=melted_df, x='pos', y='Score', hue='Topology', palette=palette, alpha=0.6, s=12)
+        palette = self.topo_colors if set(clean_cols) <= set(self.topo_colors) else dict(zip(clean_cols, sns.color_palette(n_colors=len(clean_cols))))
+        if len(clean_cols) > 1:
+            dominant = max(clean_cols, key=lambda c: np.nanmean(renamed_df[c].to_numpy(dtype=float)))
+            groups = [[dominant], [c for c in clean_cols if c != dominant]]
+        else:
+            groups = [clean_cols]
 
-        scores = melted_df['Score'].to_numpy(dtype=float)
-        finite_scores = scores[np.isfinite(scores)]
-        abs_scores = np.abs(finite_scores)
-        if self._needs_log_scale(abs_scores):
-            # Auto-detected off magnitude (see _needs_log_scale), same
-            # treatment as plot_dist/plot_sums, so a scatter of raw c*/avg*
-            # sums (which can span orders of magnitude across window sizes)
-            # doesn't squash the low end flat. c*ABBA/c*BABA are CASTER's
-            # signed scoreCnt() evidence (not a plain count) and are
-            # genuinely negative roughly half the time -- a plain log axis
-            # silently drops those points, so switch to symlog instead
-            # whenever negatives are present, with the same NOISE_FLOOR
-            # (1e-9, see apply_normalize) as linthresh: below that, values
-            # are float cancellation residue around a "should be exactly 0"
-            # result, not real signal, so they belong in the linear zone
-            # around zero rather than stretched out over more log decades.
-            if (finite_scores < 0).any():
-                plt.gca().set_yscale('symlog', linthresh=1e-9)
-            else:
-                plt.gca().set_yscale('log')
-
-        # Draw vertical split lines and shade alt regions if a ground truth pattern is known
-        self._shade_locus_pattern(plt.gca())
+        fig, axes = plt.subplots(len(groups), 1, figsize=(12, 4 * len(groups) + 1), sharex=True, squeeze=False)
+        axes = axes[:, 0]
+        for ax, cols in zip(axes, groups):
+            melted_df = renamed_df.melt(id_vars=['pos'], value_vars=cols, var_name='Topology', value_name='Score')
+            sub_palette = {c: palette[c] for c in cols}
+            sns.scatterplot(data=melted_df, x='pos', y='Score', hue='Topology', palette=sub_palette, alpha=0.6, s=12, ax=ax)
+            self._plot_topology_means(ax, renamed_df, cols, sub_palette)
+            self._auto_yscale(ax, melted_df['Score'].to_numpy(dtype=float))
+            self._shade_locus_pattern(ax)
+            ax.set_xlabel('')
+            ax.set_ylabel('Topology Score Value', fontsize=11, labelpad=8)
+            ax.legend(loc='upper right', framealpha=0.9)
 
         pattern = not self.all_null_title and self.locus_pattern is not False and self._ground_truth_pattern()
-        title = f'{pattern}: {self.gene_name}' if pattern else self.gene_name
+        title = self._scatter_title(pattern)
         if self.data_tag:
             title += f' ({self.data_tag})'
-        plt.title(title, fontsize=13, fontweight='bold', pad=10)
-        plt.xlabel('Genomic Position (pos)', fontsize=11, labelpad=8)
-        plt.ylabel('Topology Score Value', fontsize=11, labelpad=8)
-        plt.legend(loc='upper right', framealpha=0.9)
+        axes[0].set_title(title, fontsize=13, fontweight='bold', pad=10)
+        axes[-1].set_xlabel('Genomic Position (pos)', fontsize=11, labelpad=8)
         plt.tight_layout()
-        add_subdivision_xticks(plt.gca())
+        add_subdivision_xticks(axes[-1])
 
         output_dir = self.data_dir
         os.makedirs(output_dir, exist_ok=True)
@@ -1668,6 +1724,30 @@ class CasterPlotter:
         split = "Null (dashed) vs Outlier (solid) " if len(series['ABBA']) > 1 else ""
         self._save_topology_grid(fig, f'{split}Topology-Score ECDFs: {self.gene_name}', 'ecdf.png', 'topology ECDF plot')
 
+    def plot_moments(self):
+        series = self._topology_series()
+        if series is None:
+            print("Need all three ABBA/BABA/AABB topology columns for a moments plot; skipping.")
+            return
+        fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
+        regions = [g[0] for g in series['ABBA']]
+        width = 0.8 / len(regions)
+        for ax, (name, fn) in zip(axes, (("Skewness", lambda v: skew(v, bias=False)), ("Excess kurtosis", lambda v: kurtosis(v, bias=False)))):
+            for j, region in enumerate(regions):
+                vals = []
+                for t in ('ABBA', 'BABA', 'AABB'):
+                    v = series[t][j][2]
+                    vals.append(fn(v) if len(v) > 2 else np.nan)
+                ax.bar(np.arange(3) + (j - (len(regions) - 1) / 2) * width, vals, width, label=region,
+                       color=[self.topo_colors[t] for t in ('ABBA', 'BABA', 'AABB')], alpha=1.0 if region != 'Null' else 0.55,
+                       hatch='//' if region == 'Null' else None, edgecolor='white')
+            ax.axhline(0, color='black', linewidth=0.8)
+            ax.set_xticks(np.arange(3))
+            ax.set_xticklabels(['ABBA', 'BABA', 'AABB'])
+            ax.set_title(name, fontsize=11, fontweight='bold')
+            ax.legend(fontsize=8)
+        self._save_topology_grid(fig, f'Skewness / Kurtosis: {self.gene_name}', 'moments.png', 'moments plot')
+
     QQ_DISTS = {
         "gaussian": (norm, "norm", "Gaussian"),
         "exp": (expon, "expon", "Exponential"),
@@ -1773,6 +1853,7 @@ def write_ground_truth_stats(scores_file, output_dir, locus_pattern=None, dist_t
 
     stats = {"Overall": (Y.mean(axis=0), np.cov(Y, rowvar=False).reshape(3, 3))}
     stats["OverallSkewness"] = skew(Y, axis=0, bias=True).tolist()
+    stats["OverallKurtosis"] = kurtosis(Y, axis=0, bias=True).tolist()
     stats["OverallMardiaSkewness"] = mardia_skewness(Y)
 
     # Within-window variance/mean: how much the raw per-site topology
@@ -1845,10 +1926,12 @@ def write_ground_truth_stats(scores_file, output_dir, locus_pattern=None, dist_t
             if len(null_vals) > 1:
                 stats["Null"] = (null_vals.mean(axis=0), np.cov(null_vals, rowvar=False).reshape(3, 3))
                 stats["NullSkewness"] = skew(null_vals, axis=0, bias=True).tolist()
+                stats["NullKurtosis"] = kurtosis(null_vals, axis=0, bias=True).tolist()
                 stats["NullMardiaSkewness"] = mardia_skewness(null_vals)
             if len(alt_vals) > 1:
                 stats["Alt"] = (alt_vals.mean(axis=0), np.cov(alt_vals, rowvar=False).reshape(3, 3))
                 stats["AltSkewness"] = skew(alt_vals, axis=0, bias=True).tolist()
+                stats["AltKurtosis"] = kurtosis(alt_vals, axis=0, bias=True).tolist()
                 stats["AltMardiaSkewness"] = mardia_skewness(alt_vals)
 
             if bucket_means is not None:
@@ -2022,7 +2105,7 @@ def build_parser():
     parser.add_argument(
         "--plot",
         nargs="*",
-        choices=["scatter", "dist", "correlation", "topology_pairs", "quartet_counts", "sums", "ecdf", "qq", "qq-gaussian", "qq-exp", "qq-dexp", "none"],
+        choices=["scatter", "dist", "correlation", "topology_pairs", "quartet_counts", "sums", "ecdf", "moments", "qq", "qq-gaussian", "qq-exp", "qq-dexp", "none"],
         default=None,
         help="List of plots to generate (choices: scatter, the topology "
              "scatter plot; dist, per-topology Null/Alt "
@@ -2345,7 +2428,7 @@ def run_caster_pair(args, repo_root, data_dir, final_output_path, locus_pattern)
         dist_type=args.dist_type,
     )
 
-    if args.plot and (any(p in args.plot for p in ("scatter", "dist", "correlation", "topology_pairs", "quartet_counts", "sums", "ecdf")) or qq_dists(args.plot)):
+    if args.plot and (any(p in args.plot for p in ("scatter", "dist", "correlation", "topology_pairs", "quartet_counts", "sums", "ecdf", "moments")) or qq_dists(args.plot)):
         # chunk_scores.tsv's columns (pos, c*ABBA, c*BABA, c*AABB) are written
         # by caster-pair.cpp to mirror dstar's scores.tsv exactly, so the same
         # CasterPlotter -- same palette, same ground-truth shading -- renders
@@ -2361,6 +2444,7 @@ def run_caster_pair(args, repo_root, data_dir, final_output_path, locus_pattern)
             plot_quartet_counts=("quartet_counts" in args.plot),
             plot_sums=("sums" in args.plot),
             plot_ecdf=("ecdf" in args.plot),
+            plot_moments=("moments" in args.plot),
             plot_qq=qq_dists(args.plot),
             locus_pattern=locus_pattern,
         )
@@ -2476,7 +2560,7 @@ def run_caster_site(args, repo_root, data_dir, final_output_path, locus_pattern)
         dist_type=args.dist_type,
     )
 
-    if args.plot and (any(p in args.plot for p in ("scatter", "dist", "correlation", "topology_pairs", "quartet_counts", "sums", "ecdf")) or qq_dists(args.plot)):
+    if args.plot and (any(p in args.plot for p in ("scatter", "dist", "correlation", "topology_pairs", "quartet_counts", "sums", "ecdf", "moments")) or qq_dists(args.plot)):
         # chunk_scores.tsv's columns (pos, c*ABBA, c*BABA, c*AABB) are written
         # by caster-site.cpp to mirror dstar's scores.tsv exactly, so the same
         # CasterPlotter -- same palette, same ground-truth shading -- renders
@@ -2492,6 +2576,7 @@ def run_caster_site(args, repo_root, data_dir, final_output_path, locus_pattern)
             plot_quartet_counts=("quartet_counts" in args.plot),
             plot_sums=("sums" in args.plot),
             plot_ecdf=("ecdf" in args.plot),
+            plot_moments=("moments" in args.plot),
             plot_qq=qq_dists(args.plot),
             locus_pattern=locus_pattern,
         )
@@ -2696,6 +2781,11 @@ def main(argv=None):
             print(f"[caster] Resolved locus spec '{args.fasta_file}' -> '{spec_fasta}'")
             null_node = args.fasta_file.parts[1] if args.fasta_file.parts[0] == NULL_SIM_CATEGORY else None
             args.fasta_file = spec_fasta
+        elif (missing := missing_locus_fasta(args.fasta_file)) is not None:
+            print(f"[caster] FASTA for locus spec '{args.fasta_file}' is gone ('{missing}') -- using cached scores only.")
+            args.fasta_file = missing
+            if args.shuffle_null is None:
+                args.shuffle_null = True
         else:
             exit_if_compressed_fasta(args.fasta_file)
 
@@ -2722,7 +2812,7 @@ def main(argv=None):
                 if candidate.exists():
                     source_fasta = candidate
                     break
-        if not source_fasta.exists():
+        if not source_fasta.exists() and not regen_plot_only:
             exit_if_compressed_fasta(source_fasta)
             sys.exit(f"Error: Source FASTA '{source_fasta}' (recovered from '{regen_output_path}') no longer exists.")
 
@@ -2776,7 +2866,10 @@ def main(argv=None):
         args.bench = False
 
     from .utils import shuffle_null_fasta
-    args.fasta_file, args.shuffle_null = shuffle_null_fasta(args.fasta_file, args.shuffle_null)
+    if args.fasta_file.exists():
+        args.fasta_file, args.shuffle_null = shuffle_null_fasta(args.fasta_file, args.shuffle_null)
+    else:
+        args.shuffle_null = bool(args.shuffle_null)
 
     if is_null_sim_fasta(args.fasta_file) and args.mapping is None:
         if null_node is None and regen_output_path is not None:
@@ -2847,6 +2940,7 @@ def main(argv=None):
                 plot_quartet_counts=("quartet_counts" in args.plot),
                 plot_sums=("sums" in args.plot),
                 plot_ecdf=("ecdf" in args.plot),
+                plot_moments=("moments" in args.plot),
                 plot_qq=qq_dists(args.plot),
                 locus_pattern=locus_pattern,
             )
@@ -2860,7 +2954,7 @@ def main(argv=None):
         return final_output_path
 
     same_as_bench = not args.shift_caster and args.left == 0 and args.right is None and (args.mapping is None or is_null_sim_fasta(args.fasta_file))
-    if not args.bench and same_as_bench and args.output_file != regen_output_path:
+    if not args.bench and same_as_bench and (args.output_file != regen_output_path or not args.fasta_file.exists()):
         store_path = _derive_output_path(args.normalize, args.ilr, bench=True)
         if store_path.exists() and store_path.resolve() != final_output_path.resolve():
             print(f"Found benchmarked scores at '{store_path}' -- reusing instead of recomputing.")

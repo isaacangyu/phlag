@@ -238,6 +238,8 @@ def _report_state(state):
 
 
 _TRANSITION_ROW_PREFIX = {"Ground truth": "gt_transition", "Viterbi path": "viterbi_transition", "Final": "transition"}
+_RE_VIT_EHD = re.compile(r'^Viterbi eHD:\s*(\S+)\s*$')
+_RE_GT_EHD = re.compile(r'^Ground truth eHD:\s*(\S+)\s*$')
 _RE_CASTER_MTIME = re.compile(r'^Caster source mtime:\s*([\d.eE+]+)\s*$')
 _RE_PHLAG_MTIME = re.compile(r'^Phlag source mtime:\s*([\d.eE+]+)\s*$')
 _RE_CLIP_ACTIVATIONS = re.compile(
@@ -317,6 +319,20 @@ def _parse_branch_length_value(value_str):
         return None
 
 
+def pareto_set_f1(report_path, f1):
+    import pandas as pd
+
+    report_path = pathlib.Path(report_path)
+    tsv = report_path.with_name("pareto.tsv" if report_path.stem == "report" else f"{report_path.stem}_pareto.tsv")
+    if f1 is None or "pareto-knee" not in report_path.parts or not tsv.exists():
+        return f1
+    df = pd.read_csv(tsv, sep="\t")
+    if not {"knee_solution", "F1"} <= set(df):
+        return f1
+    mean = df.loc[df["knee_solution"].astype(str) == "True", "F1"].mean()
+    return float(mean) if np.isfinite(mean) else f1
+
+
 def parse_report(report_path):
     """
     Parses a phlag report.tsv header block into a plain dict.
@@ -344,6 +360,8 @@ def parse_report(report_path):
         "fitted_alt_mean": None, "fitted_alt_cov": None,
         "em_hd": None,
         "gt_hd": None,
+        "vit_ehd": None,
+        "gt_ehd": None,
         "gt_hd_is_joint": False,
         "topology_hd": {},
         "transition_null_to_null": None, "transition_null_to_alt": None,
@@ -480,6 +498,14 @@ def parse_report(report_path):
             )
             if m:
                 parsed["em_hd"] = float(m.group(1))
+                continue
+
+            m = _RE_VIT_EHD.match(line) or _RE_GT_EHD.match(line)
+            if m:
+                try:
+                    parsed["vit_ehd" if line.startswith("Viterbi") else "gt_ehd"] = float(m.group(1))
+                except ValueError:
+                    pass
                 continue
 
             m = _RE_GT_EM_DIVERGENCE.match(line) or _RE_GT_EM_DIVERGENCE_LEGACY_HD_LABEL.match(line)
@@ -721,6 +747,8 @@ class RunRecord:
     alt_kl_agg: Optional[float] = None
     em_hd: Optional[float] = None
     gt_hd: Optional[float] = None
+    vit_ehd: Optional[float] = None
+    gt_ehd: Optional[float] = None
     null_mean_norm: Optional[float] = None
     null_cov_norm: Optional[float] = None
     null_mean_ABBA: Optional[float] = None
@@ -1146,7 +1174,7 @@ class BenchmarkStats:
         record.tpr = parsed["tpr"]
         record.fpr = parsed["fpr"]
         record.precision = parsed["precision"]
-        record.f1 = parsed["f1"]
+        record.f1 = pareto_set_f1(report_path, parsed["f1"])
         record.accuracy = parsed["accuracy"]
         record.auc = parsed["auc"]
         record.tp, record.fp = parsed["tp"], parsed["fp"]
@@ -1168,6 +1196,8 @@ class BenchmarkStats:
 
         record.em_hd = parsed["em_hd"]
         record.gt_hd = parsed["gt_hd"]
+        record.vit_ehd = parsed["vit_ehd"]
+        record.gt_ehd = parsed["gt_ehd"]
 
         # Global mean/covariance norms (Null, Alt, Overall/pooled), plus the
         # raw per-topology mean vector itself (ABBA/BABA/AABB, matching
@@ -1506,7 +1536,7 @@ class BenchmarkStats:
         "in_panel_a", "in_panel_b", "in_panel_relerr", "in_panel_em_divergence",
         "in_panel_hd_alt", "hd_bin",
         "null_kl_agg", "alt_kl_agg",
-        "em_hd", "gt_hd",
+        "em_hd", "gt_hd", "vit_ehd", "gt_ehd",
         "null_mean_norm", "null_cov_norm",
         "null_mean_ABBA", "null_mean_BABA", "null_mean_AABB",
     ] + [f"null_{c}" for c in TOPO_VAR_COV_COLUMNS] + [f"null_{c}" for c in TOPO_WITHIN_COLUMNS] + [
@@ -1593,6 +1623,8 @@ class BenchmarkStats:
             "alt_kl_agg": record.alt_kl_agg,
             "em_hd": record.em_hd,
             "gt_hd": record.gt_hd,
+            "vit_ehd": record.vit_ehd,
+            "gt_ehd": record.gt_ehd,
             "null_mean_norm": record.null_mean_norm,
             "null_cov_norm": record.null_cov_norm,
             "null_mean_ABBA": record.null_mean_ABBA,
@@ -2377,12 +2409,28 @@ PHLAG_ARG_SPECS = [
     ("dist_type", "-d", False),
     ("null_emission_parameterization", "--np", False),
     ("alt_emission_parameterization", "--ap", False),
-    ("n_iters", "-L", False),
+    ("inner_iters", "-l", False),
     ("emission_lambda", "--lam", False),
     ("double_variance_init", "--double-variance-init", True),
     ("floor_fix", "--floor-fix", "bool"),
     ("eig_floor", "--eig-floor", "bool"),
     ("ehd", "--ehd", True),
+    ("mle_eps", "--mle-eps", False),
+    ("entropy_scale", "--entropy-scale", True),
+    ("total_scale", "--total-scale", True),
+    ("no_jitter", "--no-jitter", True),
+    ("kde", "--kde", False),
+    ("kde_loo", "--kde-loo", False),
+    ("kde_h", "--kde-h", False),
+    ("kde_iter", "--kde-iter", False),
+    ("kde_inner", "--kde-inner", False),
+    ("kde_tol", "--kde-tol", False),
+    ("lm_best", "--lm-best", True),
+    ("own_init", "--own-init", "bool"),
+    ("current_params", "--current-params", "bool"),
+    ("bd_ll", "--bd-ll", "bool"),
+    ("hd_ll", "--hd-ll", "bool"),
+    ("joint", "--joint", True),
     ("no_floor", "--no-floor", True),
     ("null_majority", "--null-majority", "tristate"),
     ("repulsion_optimizer", "--repulsion-optimizer", False),
@@ -2489,6 +2537,10 @@ def _build_forward_args(args, specs):
                 tokens.append(flag)
         elif value is not None:
             tokens += [flag, str(value)]
+    if specs is PHLAG_ARG_SPECS and getattr(args, "pareto", False) and not args.joint:
+        tokens.append("--no-joint")
+    if specs is PHLAG_ARG_SPECS and not getattr(args, "pareto", False) and all(getattr(args, d, None) is None for d in ("rho", "beta", "beta_prime")):
+        tokens.append("--no-prior")
     return tokens
 
 
@@ -2507,6 +2559,7 @@ def _explicit_dests(argv, parser):
 
 
 def _build_parser():
+    from phlag.utils import KdeAction, RemovedItersAction, inner_iters_option, kde_h_option, kde_option, kde_tol_option
     parser = argparse.ArgumentParser(
         description="Benchmark: run caster and phlag over every dataset in simulations/ "
                     "(always a fresh caster+phlag pass, skipping only items whose "
@@ -2638,9 +2691,10 @@ def _build_parser():
         help="Forwarded to phlag's --ap (default: free).",
     )
     phlag_group.add_argument(
-        "-L", "--n-iters", dest="n_iters", type=int_or_abbrev, default=10,
-        help="Forwarded to phlag's -L/--n-iters (default: 10).",
+        "-l", "--inner-iters", dest="inner_iters", type=inner_iters_option, default=275, metavar="N",
+        help="Forwarded to phlag's -l/--inner-iters: total inner EM steps (default: 275).",
     )
+    phlag_group.add_argument("-L", "--n-iters", dest="removed_iters", action=RemovedItersAction, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     phlag_group.add_argument(
         "--lam", dest="emission_lambda", type=float, default=1.0,
         help="Forwarded to phlag's --lam (default: 1.0).",
@@ -2660,6 +2714,71 @@ def _build_parser():
     parser.add_argument(
         "--ehd", dest="ehd", action="store_true",
         help="Forwarded to phlag's --ehd (repulsion only).",
+    )
+    parser.add_argument(
+        "--mle-eps", dest="mle_eps", type=float, default=1e-7,
+        help="Forwarded to phlag's --mle-eps (repulsion only; default: 1e-7).",
+    )
+    parser.add_argument(
+        "--entropy-scale", dest="entropy_scale", action="store_true",
+        help="Forwarded to phlag's --entropy-scale (repulsion only).",
+    )
+    parser.add_argument(
+        "--total-scale", dest="total_scale", action="store_true",
+        help="Forwarded to phlag's --total-scale (repulsion only).",
+    )
+    phlag_group.add_argument(
+        "--own-init", dest="own_init", action=argparse.BooleanOptionalAction, default=True,
+        help="Forwarded to phlag's --own-init/--no-own-init (repulsion only; default: on).",
+    )
+    phlag_group.add_argument(
+        "--current-params", dest="current_params", action=argparse.BooleanOptionalAction, default=True,
+        help="Forwarded to phlag's --current-params/--no-current-params (repulsion only; default: on).",
+    )
+    phlag_group.add_argument(
+        "--bd-ll", dest="bd_ll", action=argparse.BooleanOptionalAction, default=False,
+        help="Forwarded to phlag's --bd-ll/--no-bd-ll (repulsion only; overrides --hd-ll; default: off).",
+    )
+    phlag_group.add_argument(
+        "--hd-ll", dest="hd_ll", action=argparse.BooleanOptionalAction, default=False,
+        help="Forwarded to phlag's --hd-ll/--no-hd-ll (repulsion only; default: off).",
+    )
+    phlag_group.add_argument(
+        "--joint", dest="joint", action=argparse.BooleanOptionalAction, default=None,
+        help="Forwarded to phlag's --joint (repulsion only; default: on with --pareto, else off).",
+    )
+    parser.add_argument(
+        "--lm-best", dest="lm_best", action="store_true",
+        help="Forwarded to phlag's --lm-best (LM fits only).",
+    )
+    parser.add_argument(
+        "--no-jitter", dest="no_jitter", action="store_true",
+        help="Forwarded to phlag's --no-jitter (gaussian only).",
+    )
+    parser.add_argument(
+        "--kde", dest="kde", action=KdeAction, nargs="?", const="post", default=None, type=kde_option,
+        help="Forwarded to phlag's --kde [post|hmm|first|likelihood|X] (gaussian only; default: off).",
+    )
+    parser.add_argument(
+        "--kde-loo", dest="kde_loo", action=KdeAction, nargs="?", const="post", default=None, type=kde_option,
+        help="Forwarded to phlag's --kde-loo [mode]: used instead of --kde, leave-one-out densities (default: off).",
+    )
+    parser.add_argument(
+        "-Lk", "--kde-iter", dest="kde_iter", type=int, default=None, metavar="K",
+        help="Forwarded to phlag's -Lk: switch to KDE EM after outer iteration K, 0 = from the start (bare --kde only).",
+    )
+    parser.add_argument(
+        "-lk", "--kde-inner", dest="kde_inner", type=int, default=0, metavar="N",
+        help="Forwarded to phlag's -lk: switch to KDE at the N-th inner step after outer iteration -Lk "
+             "(-Lk 0: 0 = uniform 1/n weights, 1 = initial Gaussian posterior).",
+    )
+    parser.add_argument(
+        "--kde-tol", dest="kde_tol", type=kde_tol_option, default=1e-3, metavar="TOL",
+        help="Forwarded to phlag's --kde-tol: M-step log-likelihood change that triggers --kde likelihood's switch (default: 0.001).",
+    )
+    parser.add_argument(
+        "--kde-h", dest="kde_h", type=kde_h_option, default=None, metavar="H",
+        help="Forwarded to phlag's --kde-h: KDE bandwidth. Written '-h H' when --kde is given.",
     )
     parser.add_argument(
         "--no-floor", dest="no_floor", action="store_true",
@@ -2684,11 +2803,15 @@ def _build_parser():
              "TOTAL_CORE_BUDGET // this loci run at once.",
     )
     phlag_group.add_argument(
-        "--pareto", dest="pareto", nargs="?", const=True, default=False, choices=("em", "transition", "hmm", "oracle"),
+        "--pareto", dest="pareto", nargs="?", const=True, default=False, choices=("em", "transition", "hmm", "oracle", "knee", "likelihood"),
         help="Forwarded to phlag's --pareto. Bare: per-locus ext-avg sweep -> <pattern>_pareto.tsv next to each report (no plot); "
              "pareto/ leaf = per-locus max Viterbi eHD - null_frac config (its report in <label>/). em/transition/hmm: per locus, only the chosen "
              "preset fit is reported; path segment 'pareto-<mode>'. oracle: per locus, the max-F1 config of the parent run's bare sweep "
-             "(<pattern>_pareto.tsv; only that config is fit), else a full ext-avg sweep; path segment 'pareto-oracle'.",
+             "(<pattern>_pareto.tsv with every config's fit saved; only that config is fit), else a full ext-avg sweep; path segment 'pareto-oracle'. "
+             "knee: per locus, the knee config (see phlag --pareto), picked from the parent run's bare sweep or its pareto-oracle/ "
+             "sweep if every config's fit was saved, else a full sweep; knee_solution column of <pattern>_pareto.tsv = the solution set, summary F1 = mean F1 over it (other metrics: knee config); path segment 'pareto-knee'. "
+             "likelihood: per locus, the max Viterbi log-likelihood config, picked like knee; path segment 'pareto-likelihood'. "
+             "Every sweep saves each config's report and fit in <label>/.",
     )
     phlag_group.add_argument(
         "--mu", dest="lm_damping", type=float, default=1.0,
@@ -2725,11 +2848,15 @@ def _build_parser():
     )
     phlag_group.add_argument(
         "--rho", dest="rho", type=float, default=None,
-        help="Forwarded to phlag's --rho (default: unset, no transition prior).",
+        help="Forwarded to phlag's --rho (default: 0.9, also with only --beta/--beta-prime; none with --no-prior or bare --pareto).",
     )
     phlag_group.add_argument(
         "--beta", dest="beta", type=float, default=None,
-        help="Forwarded to phlag's --beta (default: unset, no transition prior).",
+        help="Forwarded to phlag's --beta (default: 4, also with only --rho).",
+    )
+    phlag_group.add_argument(
+        "--no-prior", dest="no_prior", action="store_true",
+        help="No sticky Dirichlet transition prior (forwards phlag's --no-prior).",
     )
     phlag_group.add_argument(
         "--beta-prime", dest="beta_prime", type=float, default=None,
@@ -2785,16 +2912,50 @@ def _resolve_sweep_spec(raw, parser, explicit_dests):
 def parse_arguments(argv=None):
     if argv is None:
         argv = sys.argv[1:]
+    from phlag.utils import fill_prior, normalize_kde_args, rewrite_kde_h
+    argv = rewrite_kde_h(argv)
     parser = _build_parser()
     args = parser.parse_args(argv)
+    normalize_kde_args(args, parser)
     args.explicit_dests = _explicit_dests(argv, _build_parser())
     if args.step_size is None:
         args.step_size = args.window_size
+    if args.no_prior and (args.rho is not None or args.beta is not None or args.beta_prime is not None):
+        parser.error("--no-prior excludes --rho/--beta/--beta-prime")
+    if not args.pareto and not args.no_prior and args.rho is None and args.beta is None and args.beta_prime is None:
+        args.rho, args.beta = 0.9, 4.0
+    fill_prior(args)
     if args.site is None:
         args.site = not args.pair
+    if args.joint is None:
+        args.joint = bool(args.pareto) and args.dist_type == "gaussian" and all(
+            getattr(args, d) in ("free", "repulsion") for d in ("null_emission_parameterization", "alt_emission_parameterization")
+            if d in args.explicit_dests)
+    if args.joint:
+        for dest in ("null_emission_parameterization", "alt_emission_parameterization"):
+            if dest not in args.explicit_dests:
+                setattr(args, dest, "repulsion")
     if not args.pareto and "repulsion" not in (args.null_emission_parameterization, args.alt_emission_parameterization):
         args.eig_floor = False
         args.ehd = False
+        if not (args.kde or args.kde_loo) or args.mle_eps == 1e-7:
+            args.mle_eps = None
+        args.entropy_scale = False
+        args.total_scale = False
+        args.own_init = False
+        args.current_params = False
+        args.bd_ll = False
+        args.hd_ll = False
+        args.joint = False
+    if args.bd_ll:
+        args.hd_ll = False
+    if not args.pareto:
+        from phlag.utils import uses_lm
+        if not uses_lm(args.null_emission_parameterization, args.alt_emission_parameterization, args.repulsion_optimizer or "lm"):
+            args.lm_best = False
+    if args.joint:
+        args.own_init = False
+        args.total_scale = False
     if args.sweep is not None:
         args.sweep = _resolve_sweep_spec(args.sweep, parser, args.explicit_dests)
     return args
@@ -3201,23 +3362,34 @@ def run_all(args, sim_root, out_dir):
             return []
         reports = (out_dir / "reports").resolve()
         rel = pathlib.Path(report_path).resolve().relative_to(reports)
+        if args.pareto in ("oracle", "knee", "likelihood"):
+            import pandas as pd
+            from phlag.phlag import pareto_tsv_covers
+            for base in (out_dir.parent, *([out_dir.parent / "pareto-oracle"] if args.pareto in ("knee", "likelihood") else [])):
+                src = (base / "reports" / rel).resolve()
+                src = src.with_name(f"{src.stem}_pareto.tsv")
+                if src.exists() and ("F1" in (d := pd.read_csv(src, sep="\t")) or args.pareto == "likelihood") and pareto_tsv_covers(d, pareto_labels):
+                    return ["--pareto-fits", str(src)]
+            return []
         src_reports = out_dir / "pareto-oracle" / "reports" if args.pareto is True else out_dir.parent / "reports"
         src = (src_reports / rel).resolve()
         src = src.with_name(f"{src.stem}_pareto.tsv")
         if args.pareto is True:
             import pandas as pd
-            if not src.exists() or "final" not in (d := pd.read_csv(src, sep="\t")) or not pareto_labels <= set(d["config"]):
+            from phlag.phlag import pareto_tsv_full
+            if (not src.exists() or "final" not in (d := pd.read_csv(src, sep="\t")) or not pareto_labels <= set(d["config"])
+                    or not pareto_tsv_full(d[d["config"].isin(pareto_labels)])):
                 return []
         return ["--pareto-fits", str(src)] if src.exists() else []
 
     pareto_labels = None
-    if args.pareto is True:
+    if args.pareto in (True, "oracle", "knee", "likelihood"):
         from phlag.phlag import PARETO_EXT_PRESET, add_pareto_preset, pareto_configs, split_pareto_flag, _silenced
         with _silenced():
             pareto_labels = {lab for lab, _ in pareto_configs(add_pareto_preset(split_pareto_flag(["scores.tsv", "--bench"] + phlag_forward_args)[1], PARETO_EXT_PRESET), full=True)}
 
     def full_sweep(report_path):
-        return args.pareto in (True, "oracle") and not pareto_fits_args(report_path)
+        return args.pareto in (True, "oracle", "knee", "likelihood") and not pareto_fits_args(report_path)
 
     def run_phlag_item(item):
         rel_path, fasta_path, scores_path, report_path = item
@@ -3294,7 +3466,7 @@ ANALYSIS_METRICS = ["accuracy", "tpr", "fpr", "precision", "f1", "roc_auc"] + ["
     f"relerr_{topo}_{state}"
     for topo in TOPOLOGY_NAMES
     for state in RELERR_STATES
-] + ["em_hd", "gt_hd"] + [
+] + ["em_hd", "gt_hd", "vit_ehd", "gt_ehd"] + [
     "null_mean_norm", "null_cov_norm",
     "null_mean_ABBA", "null_mean_BABA", "null_mean_AABB",
 ] + [f"null_{c}" for c in TOPO_VAR_COV_COLUMNS] + [f"null_{c}" for c in TOPO_WITHIN_COLUMNS] + [
@@ -3499,9 +3671,15 @@ def _read_args_json(args_json_path):
     if not args_json_path.exists():
         return {}
     try:
-        return json.loads(args_json_path.read_text())
+        args = json.loads(args_json_path.read_text())
     except Exception:
         return {}
+    if "mle_eps" not in args and args.get("no_eps"):
+        args["mle_eps"] = 0.0 if args.get("no_floor") else 1e-7 if args.get("floor_fix") else 1e-5
+    if "n_iters" in args:
+        from phlag.utils import legacy_inner_iters
+        args["inner_iters"] = legacy_inner_iters(args.pop("n_iters") or 10)
+    return args
 
 
 def finished_with_same_args(args, out_dir):
@@ -3538,7 +3716,7 @@ PARETO_FINAL = "ehd-null"
 
 def _pareto_tsv_has_final(tsv):
     with open(tsv) as f:
-        return "final" in f.readline().rstrip("\n").split("\t")
+        return {"final", "viterbi_ll"} <= set(f.readline().rstrip("\n").split("\t"))
 
 
 def pareto_tsv_complete(report_path, labels):
@@ -3547,8 +3725,9 @@ def pareto_tsv_complete(report_path, labels):
     tsv = report_path.with_name(f"{report_path.stem}_pareto.tsv")
     if not tsv.exists():
         return False
+    from phlag.phlag import pareto_tsv_full
     df = pd.read_csv(tsv, sep="\t")
-    return "final" in df and set(df["config"]) == labels
+    return "final" in df and set(df["config"]) == labels and pareto_tsv_full(df)
 
 
 def best_pareto_report(report_path):
@@ -3558,6 +3737,9 @@ def best_pareto_report(report_path):
     if not pareto_tsv.exists():
         return None
     df = pd.read_csv(pareto_tsv, sep="\t")
+    if "chosen" in df and df["chosen"].astype(bool).any():
+        row = df[df["chosen"].astype(bool)].iloc[0]
+        return pathlib.Path(row["report"]), row["config"]
     if "final" in df:
         df = df[df["report"].fillna("") != ""]
     best = df.sort_values("final" if "final" in df else "score", ascending=False, na_position="last", kind="stable")

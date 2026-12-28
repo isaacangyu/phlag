@@ -56,6 +56,7 @@ def read_commands(path):
 
 
 def parse_commands(text):
+    from phlag.utils import rewrite_kde_h
     commands = []
     for line in re.sub(r"\\\n", " ", text).splitlines():
         lex = shlex.shlex(line, posix=True, punctuation_chars=";&|")
@@ -64,12 +65,12 @@ def parse_commands(text):
         for tok in lex:
             if set(tok) <= set(";&|"):
                 if current:
-                    commands.append(current)
+                    commands.append(rewrite_kde_h(current))
                 current = []
             else:
                 current.append(tok)
         if current:
-            commands.append(current)
+            commands.append(rewrite_kde_h(current))
     return commands
 
 
@@ -112,8 +113,6 @@ def validate_argv(argv):
             ns = parser.parse_args(argv[1:])
     except SystemExit:
         return err.getvalue().strip().splitlines()[-1].split(": error: ", 1)[-1]
-    if hasattr(ns, "rho") and (ns.rho is None) != (ns.beta is None and getattr(ns, "beta_prime", None) is None):
-        return "--rho and --beta/--beta-prime must both be set, or both omitted"
     return None
 
 
@@ -176,14 +175,14 @@ def resolve_step(combo):
 
 def path_segments(combo, other):
     from phlag.caster import format_val
-    from phlag.utils import PHLAG_SEGMENT_DEFAULTS, phlag_param_segment
+    from phlag.utils import DEFAULT_BETA, DEFAULT_RHO, PHLAG_SEGMENT_DEFAULTS, phlag_param_segment
     segs = []
     vals = {**other, **combo}
-    if ("rho" in combo or "beta" in combo or "beta_prime" in combo) and "rho" in vals:
-        rho = float(vals["rho"])
-        if "beta" in vals:
-            segs.append(f"rho{rho}_beta{float(vals['beta'])}")
-        elif "beta_prime" in vals:
+    if "rho" in combo or "beta" in combo or "beta_prime" in combo:
+        rho = float(vals.get("rho", DEFAULT_RHO))
+        if "beta" in vals or "beta_prime" not in vals:
+            segs.append(f"rho{rho}_beta{float(vals.get('beta', DEFAULT_BETA))}")
+        else:
             segs.append(f"rho{rho}_betaprime{float(vals['beta_prime'])}")
     for dest, raw in combo.items():
         if dest in BATCH_DESTS:
@@ -303,6 +302,8 @@ def split_command(tokens):
             else:
                 argv += [flag, *vals]
         argv += [tok for opt, _, vals in on for tok in (opt, *vals)]
+        argv += [f"--no-{opt[2:]}" for (opt, act, _), state in zip(toggles, states)
+                 if state is None and isinstance(act, argparse.BooleanOptionalAction)]
         label = [cmd]
         if split_pos:
             label.append(pos[0].removesuffix("/scores.tsv"))

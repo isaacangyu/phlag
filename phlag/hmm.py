@@ -164,9 +164,16 @@ def hmm_two_filter_smoother(
     return posterior
 
 
-def gaussian_bhattacharyya_coefficient(mu1, Sigma1, mu2, Sigma2):
+BC_EPS = 1e-9
+HELLINGER_EPS = 1e-6
+
+
+def gaussian_bhattacharyya_coefficient(mu1, Sigma1, mu2, Sigma2, eps=BC_EPS):
+    return jnp.exp(-gaussian_bhattacharyya_distance(mu1, Sigma1, mu2, Sigma2, eps))
+
+
+def gaussian_bhattacharyya_distance(mu1, Sigma1, mu2, Sigma2, eps=BC_EPS):
     d = mu1.shape[0]
-    eps = 1e-6
     Sigma_avg = 0.5 * (Sigma1 + Sigma2) + eps * jnp.eye(d)
     diff = mu1 - mu2
     _, logdet1 = jnp.linalg.slogdet(Sigma1 + eps * jnp.eye(d))
@@ -174,7 +181,7 @@ def gaussian_bhattacharyya_coefficient(mu1, Sigma1, mu2, Sigma2):
     _, logdet_avg = jnp.linalg.slogdet(Sigma_avg)
     log_coef = 0.25 * logdet1 + 0.25 * logdet2 - 0.5 * logdet_avg
     quad = diff @ jnp.linalg.solve(Sigma_avg, diff)
-    return jnp.exp(log_coef - 0.125 * quad)
+    return 0.125 * quad - log_coef
 
 
 GL_NODES = np.array([-np.sqrt(0.6), 0.0, np.sqrt(0.6)])
@@ -223,7 +230,7 @@ def emission_norm_str(params):
 
 
 def gaussian_hellinger2(mu1, Sigma1, mu2, Sigma2):
-    bc = gaussian_bhattacharyya_coefficient(mu1, Sigma1, mu2, Sigma2)
+    bc = gaussian_bhattacharyya_coefficient(mu1, Sigma1, mu2, Sigma2, HELLINGER_EPS)
     return jnp.maximum(1.0 - bc, 0.0)
 
 
@@ -503,6 +510,7 @@ COV_FLOOR = 1e-5
 COV_FLOOR_FIX = 1e-7
 SIGMA_MIN = 1e-2
 EIG_FLOOR_REL = 1e-3
+EMPTY_STATE_TOL = 1e-6
 
 
 class EmissionParam(Enum):
@@ -526,16 +534,39 @@ class PhlagHMMEmissions(HMMEmissions):
         repulsion_optimizer: str = "lm",
         penalty_lambda_anneal: bool = False,
         anneal_boost: float = 2.0,
-        n_iters: int = 10,
-        increment_steps: int = 5,
+        schedule: Tuple[int, ...] = (5, 10, 15, 20, 25, 30, 35, 40, 45, 50),
         sigma_min: float = SIGMA_MIN,
         anchor_dims: Tuple[int, ...] = (),
         anchor_value: float = 0.0,
         cov_floor: float = COV_FLOOR,
         no_floor: bool = False,
         ehd_grid=None,
+        repulsion_eps: float = 1e-7,
+        entropy_scale: bool = False,
+        total_scale: bool = False,
+        no_jitter: bool = False,
+        jitter: float = 1e-6,
+        jitter_objective: bool = False,
+        own_init: bool = False,
+        joint: bool = False,
+        lm_best: bool = False,
+        current_params: bool = False,
+        bd_ll: bool = False,
+        hd_ll: bool = False,
     ):
         self.num_states = num_states
+        self.repulsion_eps = repulsion_eps
+        self.entropy_scale = entropy_scale
+        self.total_scale = total_scale
+        self.no_jitter = no_jitter
+        self.jitter = 0.0 if no_jitter else jitter
+        self.jitter_objective = jitter_objective
+        self.own_init = own_init
+        self.joint = joint
+        self.lm_best = lm_best
+        self.current_params = current_params
+        self.bd_ll = bd_ll
+        self.hd_ll = hd_ll and not bd_ll
         self.ehd_grid, self.ehd_cells = ehd_grid if ehd_grid is not None else (None, 0)
         self.cov_floor = cov_floor
         self.end_floor = 0.0 if no_floor else cov_floor
@@ -551,10 +582,9 @@ class PhlagHMMEmissions(HMMEmissions):
         self.anneal_boost = anneal_boost
         # t (in exp(-t/anneal_tau), see m_step) is counted in actual inner EM
         # steps completed, not outer-loop iterations -- phlag.py's outer loop
-        # runs (i+1)*increment_steps inner steps at outer index i, so total
-        # steps over the whole run is the arithmetic-sequence sum below, not
-        # n_iters itself. tau is a third of that total.
-        total_inner_steps = increment_steps * n_iters * (n_iters + 1) // 2
+        # runs schedule[i] inner steps at outer index i. tau is a third of
+        # the total.
+        total_inner_steps = sum(schedule)
         self.anneal_tau = max(1, 10 * total_inner_steps // 3)
 
         # "Budget mode": un-normalized, the schedule below (1 + boost*exp(-t/tau))
@@ -566,12 +596,11 @@ class PhlagHMMEmissions(HMMEmissions):
         # it out, so effective_lambda's average over the whole run equals
         # exactly penalty_lambda -- --lam becomes a budget spent unevenly
         # across iterations (elevated early, reduced later) rather than a floor.
-        # Pure Python/math here (not jnp): n_iters/increment_steps/anneal_boost
+        # Pure Python/math here (not jnp): schedule/anneal_boost
         # are all known at construction time, no need to trace this.
         weighted_exp_sum = 0.0
         cumulative = 0
-        for i in range(n_iters):
-            num_inner = (i + 1) * increment_steps
+        for num_inner in schedule:
             weighted_exp_sum += math.exp(-cumulative / self.anneal_tau) * num_inner
             cumulative += num_inner
         mean_exp = weighted_exp_sum / total_inner_steps if total_inner_steps > 0 else 0.0
@@ -586,7 +615,8 @@ class PhlagHMMEmissions(HMMEmissions):
         self, params: ParamsGaussianHMMEmissions, state: IntScalar, inputs=None
     ) -> tfd.Distribution:
         mean = params.means[state]
-        cov = params.covariances[state] + jnp.eye(self.emission_dim) * 1e-6
+        cov = params.covariances[state]
+        cov = cov + jnp.eye(self.emission_dim) * self.jitter
 
         return tfd.MultivariateNormalFullCovariance(loc=mean, covariance_matrix=cov)
 
@@ -650,22 +680,43 @@ class PhlagHMMEmissions(HMMEmissions):
         # cumulative LM attempts taken) -- t is only read when
         # penalty_lambda_anneal is on, but the clip counters are always
         # tracked so fit_em can surface gradient-clip diagnostics regardless.
-        return (jnp.array(0.0), jnp.array(0, dtype=jnp.int32), jnp.array(0, dtype=jnp.int32))
+        return (jnp.array(0.0), jnp.array(0, dtype=jnp.int32), jnp.array(0, dtype=jnp.int32), jnp.array(0.0))
 
     def update_m_step_state(
         self, params: ParamsGaussianHMMEmissions, props: ParamsGaussianHMMEmissions
     ) -> Any:
         return None
 
-    def map_estimate_repulsion(self, mu_target, Sigma_target, n, xbar, Sxx, penalty_lambda=None):
+    def _rep_term(self, mu_a, Sigma_a, mu_b, Sigma_b):
+        if self.ehd_grid is not None:
+            bc = gaussian_histogram_bc(mu_a, Sigma_a, mu_b, Sigma_b, self.ehd_grid, self.ehd_cells)
+            if self.hd_ll:
+                return -jnp.sqrt(jnp.maximum(1.0 - bc, 0.0) + 1e-12)
+            return jnp.log(jnp.clip(bc, a_min=1e-300)) if self.bd_ll else bc
+        if self.hd_ll:
+            return -jnp.sqrt(gaussian_hellinger2(mu_a, Sigma_a, mu_b, Sigma_b) + 1e-12)
+        if self.bd_ll:
+            return -gaussian_bhattacharyya_distance(mu_a, Sigma_a, mu_b, Sigma_b)
+        return gaussian_bhattacharyya_coefficient(mu_a, Sigma_a, mu_b, Sigma_b)
+
+    def _weigh(self, penalty_lambda, count, S, rep):
+        if S is None:
+            return penalty_lambda * count * rep
+        return penalty_lambda * count * ((S + rep) if (self.bd_ll or self.hd_ll) else S * rep)
+
+    def map_estimate_repulsion(self, mu_target, Sigma_target, n, xbar, Sxx, penalty_lambda=None, Sigma_old=None, n_total=None):
         penalty_lambda = self.penalty_lambda if penalty_lambda is None else penalty_lambda
         d = xbar.shape[0]
-        eps = 1e-6
+        eps = self.repulsion_eps
+        jo = (self.jitter if self.jitter_objective else 0.0) * jnp.eye(d)
+        Sigma_target = Sigma_target + jo
+        count = n_total if self.total_scale else n
+        S = (-0.5 * d * jnp.log(2 * jnp.pi) - 0.5 * jnp.linalg.slogdet(Sigma_target)[1]) if self.entropy_scale else None
         weighted_scatter_about_xbar = Sxx - n * jnp.outer(xbar, xbar)
 
         def neg_objective(params):
             mu, L = params # joint update
-            Sigma = L @ L.T + eps * jnp.eye(d)
+            Sigma = L @ L.T + jo
             Sigma_inv = jnp.linalg.inv(Sigma)
             diff = xbar - mu
             weighted_scatter_about_mu = weighted_scatter_about_xbar + n * jnp.outer(diff, diff)
@@ -674,32 +725,28 @@ class PhlagHMMEmissions(HMMEmissions):
                 n * jnp.linalg.slogdet(Sigma)[1]
                 + jnp.trace(Sigma_inv @ weighted_scatter_about_mu)
             )
-            # ll scales with n (every term above is n-weighted), but bc doesn't
-            # scale with occupancy at all -- at a fixed penalty_lambda the
-            # penalty is swamped by ll once n is more than a handful, so
-            # repulsion silently degenerates to FREE for any well-populated
-            # state. Scale the effective penalty by n so it stays proportionate
-            # to ll regardless of occupancy.
-            effective_lambda = penalty_lambda * n
-            bc = (gaussian_histogram_bc(mu, Sigma, mu_target, Sigma_target, self.ehd_grid, self.ehd_cells) if self.ehd_grid is not None
-                  else gaussian_bhattacharyya_coefficient(mu, Sigma, mu_target, Sigma_target))
-            return -(ll - effective_lambda * bc)  # repulsion: reward small BC, i.e. large Hellinger distance
+            return -(ll - self._weigh(penalty_lambda, count, S, self._rep_term(mu, Sigma, mu_target, Sigma_target)))
+
+        def penalty(mu, Sigma):
+            return self._weigh(penalty_lambda, count, S, self._rep_term(mu, Sigma + jo, mu_target, Sigma_target))
 
         mu0 = xbar
-        L0 = jnp.linalg.cholesky(Sigma_target + eps * jnp.eye(d))
+        Sigma0 = Sigma_target
+        if self.own_init:
+            Sigma0 = self._own_start(xbar, Sigma_old, n, xbar, Sxx)[1]
+        L0 = jnp.linalg.cholesky(Sigma0)
         flat0, unravel = ravel_pytree((mu0, L0))
 
         def flat_obj(flat):
             return neg_objective(unravel(flat))
 
         sigma_min = self.sigma_min
-
         def clamp_L(L):
             # Eigendecompose Sigma (symmetric by construction) and floor its
             # eigenvalues at sigma_min before re-Choleskying, instead of only
             # relying on the +eps*I floor -- directly prevents the
             # near-singular-Sigma -> exploding-gradient cascade found earlier.
-            Sigma = L @ L.T + eps * jnp.eye(d)
+            Sigma = L @ L.T
             eigvals, eigvecs = jnp.linalg.eigh(Sigma)
             eigvals = jnp.clip(eigvals, a_min=sigma_min)
             Sigma_clamped = (eigvecs * eigvals) @ eigvecs.T
@@ -713,7 +760,64 @@ class PhlagHMMEmissions(HMMEmissions):
         mu, L = unravel(flat_final)
 
         Sigma = L @ L.T + eps * jnp.eye(d)
-        return mu, Sigma, clip_count, clip_attempts
+        return mu, Sigma, clip_count, clip_attempts, penalty(mu, Sigma)
+
+    def _own_start(self, mu_old, Sigma_old, n, xbar, Sxx):
+        S = Sxx / (n + 1e-12) - jnp.outer(xbar, xbar)
+        S = 0.5 * (S + S.T)
+        ok = jnp.linalg.eigvalsh(jnp.where(jnp.isfinite(S), S, 0.0))[0] >= self.sigma_min
+        return jnp.where(ok, xbar, mu_old), jnp.where(ok, S, Sigma_old)
+
+    def map_estimate_joint(self, old_means, old_covariances, n, xbar, Sxx, penalty_lambda):
+        d = xbar.shape[1]
+        jo = (self.jitter if self.jitter_objective else 0.0) * jnp.eye(d)
+        n_total = jnp.sum(n)
+        S = None
+        if self.entropy_scale:
+            mean = jnp.einsum("k,ki->i", n, xbar) / n_total
+            pooled = jnp.sum(Sxx, axis=0) / n_total - jnp.outer(mean, mean)
+            S = -0.5 * d * jnp.log(2 * jnp.pi) - 0.5 * jnp.linalg.slogdet(pooled)[1]
+        scatter = Sxx - n[:, None, None] * jnp.einsum("ki,kj->kij", xbar, xbar)
+
+        def cov(chol):
+            return jnp.einsum("kij,klj->kil", chol, chol)
+
+        def log_lik(mu, Sigma, n_s, xbar_s, scatter_s):
+            diff = xbar_s - mu
+            return -0.5 * (n_s * jnp.linalg.slogdet(Sigma)[1]
+                           + jnp.trace(jnp.linalg.inv(Sigma) @ (scatter_s + n_s * jnp.outer(diff, diff))))
+
+        mu0, Sigma0 = jax.vmap(self._own_start)(old_means, old_covariances, n, xbar, Sxx)
+        flat0, unravel = ravel_pytree((mu0, jnp.linalg.cholesky(Sigma0)))
+
+        bc_fn = self._rep_term
+
+        target_Sigma0 = Sigma0 + jo
+
+        def penalty(mu, Sigma):
+            Sigma = Sigma + jo
+            if self.current_params:
+                bc = 0.5 * (bc_fn(mu[0], Sigma[0], mu0[1], target_Sigma0[1]) + bc_fn(mu[1], Sigma[1], mu0[0], target_Sigma0[0]))
+            else:
+                bc = bc_fn(mu[0], Sigma[0], mu[1], Sigma[1])
+            return self._weigh(penalty_lambda, n_total, S, bc)
+
+        def flat_obj(flat):
+            mu, chol = unravel(flat)
+            Sigma = cov(chol)
+            return -(jnp.sum(jax.vmap(log_lik)(mu, Sigma + jo, n, xbar, scatter)) - penalty(mu, Sigma))
+
+        def project(flat):
+            mu, chol = unravel(flat)
+            Sigma = jnp.einsum("kij,klj->kil", chol, chol)
+            eigvals, eigvecs = jnp.linalg.eigh(Sigma)
+            eigvals = jnp.clip(eigvals, a_min=self.sigma_min)
+            return ravel_pytree((mu, jnp.linalg.cholesky((eigvecs * eigvals[:, None, :]) @ jnp.swapaxes(eigvecs, 1, 2))))[0]
+
+        flat_final, clip_count, clip_attempts = self._minimize(flat_obj, flat0, project, self.repulsion_optimizer)
+        mu, chol = unravel(flat_final)
+        Sigma = cov(chol) + self.repulsion_eps * jnp.eye(d)
+        return mu, Sigma, clip_count, clip_attempts, penalty(mu, Sigma)
 
     def _minimize(self, flat_obj, flat0, project, optimizer):
         grad_flat = jax.grad(flat_obj)
@@ -758,7 +862,7 @@ class PhlagHMMEmissions(HMMEmissions):
             damping0 = self.lm_damping
 
             def step(_, carry):
-                flat, damping, clip_count, clip_attempts = carry
+                flat, damping, clip_count, clip_attempts, best_flat, best_obj = carry
                 g = grad_flat(flat)
                 H = hess_flat(flat)
                 obj0 = flat_obj(flat)
@@ -788,24 +892,36 @@ class PhlagHMMEmissions(HMMEmissions):
                     return (damping, n_tries + 1, flat_new, obj_new, clip_acc + clipped)
 
                 flat_new0, obj_new0, clipped0 = lm_try(damping)
-                damping_f, n_tries_f, flat_f, _, clip_acc_f = lax.while_loop(
+                damping_f, n_tries_f, flat_f, obj_f, clip_acc_f = lax.while_loop(
                     cond_fn, body_fn,
                     (damping, jnp.array(0, dtype=jnp.int32), flat_new0, obj_new0, clipped0),
                 )
                 damping_next = jnp.maximum(damping_f * 0.5, 1e-7)
 
                 flat_clamped = project(flat_f)
+                if self.lm_best:
+                    damping_next = jnp.minimum(damping_next, 1e10)
+                    failed = jnp.logical_or(jnp.isnan(obj_f), obj_f > obj0)
+                    flat_clamped = jnp.where(failed, flat, flat_clamped)
+                    obj_clamped = flat_obj(flat_clamped)
+                    better = obj_clamped < best_obj
+                    best_flat = jnp.where(better, flat_clamped, best_flat)
+                    best_obj = jnp.where(better, obj_clamped, best_obj)
                 # n_tries_f counts only the while_loop's retries -- +1 accounts
                 # for the initial lm_try that seeded its carry before any
                 # retry ran, so every step contributes at least one attempt.
-                return (flat_clamped, damping_next, clip_count + clip_acc_f, clip_attempts + n_tries_f + 1)
+                return (flat_clamped, damping_next, clip_count + clip_acc_f, clip_attempts + n_tries_f + 1, best_flat, best_obj)
 
             # lax.fori_loop instead of a Python loop so the 100 steps don't
             # unroll into the jit trace of the outer EM step.
-            flat_final, _, clip_count, clip_attempts = lax.fori_loop(
+            start = project(flat0) if self.lm_best else flat0
+            start_obj = flat_obj(start)
+            flat_last, _, clip_count, clip_attempts, best_flat, _ = lax.fori_loop(
                 0, 100, step,
-                (flat0, damping0, jnp.array(0, dtype=jnp.int32), jnp.array(0, dtype=jnp.int32)),
+                (start, damping0, jnp.array(0, dtype=jnp.int32), jnp.array(0, dtype=jnp.int32),
+                 start, jnp.where(jnp.isnan(start_obj), jnp.inf, start_obj)),
             ) # why fixed at 100?
+            flat_final = best_flat if self.lm_best else flat_last
         return flat_final, clip_count, clip_attempts
 
     def _expand_null_alt_equal(self, mu_r, c_r):
@@ -849,7 +965,9 @@ class PhlagHMMEmissions(HMMEmissions):
         return mu, Sigma, clip_count, clip_attempts
 
     def m_step(self, params, props, batch_stats, m_step_state):
-        t, clip_count, clip_attempts = m_step_state
+        t, clip_count, clip_attempts, _ = m_step_state
+        penalties = jnp.zeros(self.num_states)
+        joint_penalty = jnp.array(0.0)
         if props.means.trainable or props.covariances.trainable:
             stats = pytree_sum(batch_stats, axis=0)
             sum_weights, sum_x, sum_xxT = stats["sum_weights"], stats["sum_x"], stats["sum_xxT"]
@@ -873,7 +991,15 @@ class PhlagHMMEmissions(HMMEmissions):
             else:
                 penalty_lambda_t = self.penalty_lambda
 
-            for s in range(self.num_states):
+            joint = self.joint and EmissionParam.REPULSION in [EmissionParam(p) for p in self.parameterization]
+            if joint:
+                new_means, new_covariances, clip_count_j, clip_attempts_j, joint_penalty = self.map_estimate_joint(
+                    old_means, old_covariances, sum_weights, sum_x / (sum_weights[:, None] + 1e-12), sum_xxT, penalty_lambda_t,
+                )
+                clip_count = clip_count + clip_count_j
+                clip_attempts = clip_attempts + clip_attempts_j
+
+            for s in range(0 if joint else self.num_states):
                 n_s = sum_weights[s]
                 xbar_s = sum_x[s] / (n_s + 1e-12)
                 Sxx_s = sum_xxT[s]
@@ -899,28 +1025,44 @@ class PhlagHMMEmissions(HMMEmissions):
                     mu_s = xbar_s
                     if mode in (EmissionParam.NULL_ALT_ZERO, EmissionParam.BL_ANCHOR):
                         free = jnp.ones(self.emission_dim, dtype=bool).at[jnp.array(self.anchor_dims)].set(False)
-                        mu_s = jnp.where(free, xbar_s, self.anchor_value)
+                        anchor = jnp.array(self.anchor_dims)
+                        S_s = Sxx_s / (n_s + 1e-12) - jnp.outer(xbar_s, xbar_s)
+                        S_aa = S_s[anchor][:, anchor] + 1e-12 * jnp.eye(len(self.anchor_dims))
+                        shift = S_s[:, anchor] @ jnp.linalg.solve(S_aa, xbar_s[anchor] - self.anchor_value)
+                        mu_s = jnp.where(free, xbar_s - shift, self.anchor_value)
                     elif mode is EmissionParam.NULL_ALT_EQUAL:
                         anchor = jnp.array(self.anchor_dims)
                         mu_s = xbar_s.at[anchor].set(jnp.mean(xbar_s[anchor]))
                     Sigma_s = (Sxx_s / (n_s + 1e-12) - jnp.outer(xbar_s, mu_s) - jnp.outer(mu_s, xbar_s)
-                               + jnp.outer(mu_s, mu_s) + self.end_floor * jnp.eye(self.emission_dim))
+                               + jnp.outer(mu_s, mu_s))
                     if mode is EmissionParam.NULL_ALT_EQUAL:
                         Sigma_s = swap_symmetrize(Sigma_s, self.anchor_dims)
+                    if self.jitter_objective:
+                        w, V = jnp.linalg.eigh(0.5 * (Sigma_s + Sigma_s.T))
+                        Sigma_s = (V * jnp.clip(w - self.jitter, a_min=self.end_floor)) @ V.T
+                    else:
+                        Sigma_s = Sigma_s + self.end_floor * jnp.eye(self.emission_dim)
                 elif mode is EmissionParam.REPULSION:
                     other = 1 - s # assumes 2 states
-                    mu_s, Sigma_s, clip_count_s, clip_attempts_s = self.map_estimate_repulsion(
-                        old_means[other], old_covariances[other], n_s, xbar_s, Sxx_s,
-                        penalty_lambda=penalty_lambda_t,
+                    mu_t, Sigma_t = old_means[other], old_covariances[other]
+                    if self.current_params:
+                        n_o = sum_weights[other]
+                        mu_t, Sigma_t = self._own_start(mu_t, Sigma_t, n_o, sum_x[other] / (n_o + 1e-12), sum_xxT[other])
+                    mu_s, Sigma_s, clip_count_s, clip_attempts_s, penalty_s = self.map_estimate_repulsion(
+                        mu_t, Sigma_t, n_s, xbar_s, Sxx_s,
+                        penalty_lambda=penalty_lambda_t, Sigma_old=old_covariances[s], n_total=jnp.sum(sum_weights),
                     )
                     clip_count = clip_count + clip_count_s
                     clip_attempts = clip_attempts + clip_attempts_s
+                    penalties = penalties.at[s].set(jnp.where(n_s <= EMPTY_STATE_TOL, 0.0, penalty_s))
 
-                new_means = new_means.at[s].set(mu_s)
-                new_covariances = new_covariances.at[s].set(Sigma_s)
+                empty = n_s <= EMPTY_STATE_TOL
+                new_means = new_means.at[s].set(jnp.where(empty, old_means[s], mu_s))
+                new_covariances = new_covariances.at[s].set(jnp.where(empty, old_covariances[s], Sigma_s))
 
             params = params._replace(means=new_means, covariances=new_covariances)
-        m_step_state = (t, clip_count, clip_attempts)
+        repulsion = jnp.sum(penalties) + joint_penalty
+        m_step_state = (t, clip_count, clip_attempts, repulsion)
         return params, m_step_state
 
     def state_divergence(self, params: ParamsGaussianHMMEmissions) -> Float:
@@ -959,6 +1101,110 @@ class PhlagHMMEmissions(HMMEmissions):
                 total_distance += dist
                 num_pairs += 1
         return total_distance / num_pairs
+
+
+class ParamsKDEHMMEmissions(NamedTuple):
+    means: Union[Float[Array, "num_states emission_dim"], ParameterProperties]
+    covariances: Union[Float[Array, "num_states emission_dim emission_dim"], ParameterProperties]
+    weights: Union[Float[Array, "num_states num_timesteps"], ParameterProperties]
+    bandwidths: Union[Float[Array, "num_states emission_dim emission_dim"], ParameterProperties]
+
+
+def kde_bandwidth_factor(n_eff, dim, bw_scale=1.0, h=None):
+    if h is not None:
+        return h + 0.0 * n_eff
+    return bw_scale * (n_eff * (dim + 2) / 4.0) ** (-1.0 / (dim + 4))
+
+
+def kde_moments(data, weights, bw_scale=1.0, h=None):
+    w = weights / jnp.clip(weights.sum(-1, keepdims=True), a_min=1e-30)
+    means = w @ data
+    c = data[None] - means[:, None]
+    covs = jnp.einsum("st,sti,stj->sij", w, c, c)
+    n_eff = 1.0 / jnp.clip(jnp.sum(w ** 2, -1), a_min=1e-30)
+    factor = kde_bandwidth_factor(n_eff, data.shape[-1], bw_scale, h)
+    return w, means, covs, factor[:, None, None] ** 2 * covs
+
+
+class PhlagKDEHMMEmissions(HMMEmissions):
+    def __init__(self, num_states: int, emission_dim: int, data: Array, cov_floor: float = COV_FLOOR, bw_scale: float = 1.0, h: Optional[float] = None, loo: bool = False):
+        self.num_states = num_states
+        self.loo = loo
+        self.h = h
+        self.bw_scale = bw_scale
+        self.emission_dim = emission_dim
+        self.data = jnp.asarray(data, dtype=jnp.float32)
+        self.cov_floor = cov_floor
+
+    @property
+    def emission_shape(self) -> Tuple[int]:
+        return (self.emission_dim,)
+
+    def distribution(self, params: ParamsKDEHMMEmissions, state: IntScalar, inputs=None) -> tfd.Distribution:
+        H = params.bandwidths[state] + self.cov_floor * jnp.eye(self.emission_dim)
+        return tfd.MixtureSameFamily(
+            mixture_distribution=tfd.Categorical(probs=params.weights[state]),
+            components_distribution=tfd.MultivariateNormalTriL(loc=self.data, scale_tril=jnp.linalg.cholesky(H)),
+        )
+
+    def _compute_conditional_logliks(self, params: ParamsKDEHMMEmissions, emissions, inputs=None):
+        if not self.loo:
+            return super()._compute_conditional_logliks(params, emissions, inputs)
+        n, d = self.data.shape
+        if emissions.shape[0] != n:
+            raise ValueError("leave-one-out KDE can only be evaluated on its own windows")
+        spans = jnp.clip(jnp.ptp(self.data, axis=0), a_min=1e-12)
+        log_floor = -jnp.log(n) - jnp.sum(jnp.log(spans))
+
+        def state_lls(w, H):
+            L = jnp.linalg.cholesky(H + self.cov_floor * jnp.eye(d))
+            z = jax.scipy.linalg.solve_triangular(L, (self.data - self.data.mean(0)).T, lower=True).T
+            log_norm = -0.5 * d * jnp.log(2 * jnp.pi) - jnp.sum(jnp.log(jnp.diagonal(L)))
+            log_w = jnp.where(w > 0, jnp.log(jnp.where(w > 0, w, 1.0)), -jnp.inf)
+
+            def one(t):
+                others = jnp.arange(n) != t
+                rest = jnp.sum(jnp.where(others, w, 0.0))
+                lp = jnp.where(others, log_w - 0.5 * jnp.sum((z[t] - z) ** 2, -1), -jnp.inf)
+                ll = jax.scipy.special.logsumexp(lp) + log_norm - jnp.log(jnp.clip(rest, a_min=1e-30))
+                return jnp.maximum(ll, log_floor)
+
+            return jax.vmap(one)(jnp.arange(n))
+
+        return jax.vmap(state_lls)(params.weights, params.bandwidths).T
+
+    def log_prior(self, params: ParamsKDEHMMEmissions) -> Scalar:
+        return 0.0
+
+    def params_from_posterior(self, smoothed_probs):
+        w, means, covs, H = kde_moments(self.data, jnp.asarray(smoothed_probs, dtype=jnp.float32).T, self.bw_scale, self.h)
+        covs = covs + self.cov_floor * jnp.eye(self.emission_dim)
+        return ParamsKDEHMMEmissions(means=means, covariances=covs, weights=w, bandwidths=H)
+
+    def default_props(self):
+        return ParamsKDEHMMEmissions(means=ParameterProperties(), covariances=ParameterProperties(),
+                                     weights=ParameterProperties(trainable=False), bandwidths=ParameterProperties(trainable=False))
+
+    def initialize(self, key=None, method="prior", smoothed_probs=None):
+        return self.params_from_posterior(smoothed_probs), self.default_props()
+
+    def collect_suff_stats(self, params: ParamsKDEHMMEmissions, posterior: Any, emissions: Array, inputs=None) -> dict:
+        return dict(smoothed_probs=posterior.smoothed_probs)
+
+    def initialize_m_step_state(self, params, props) -> Any:
+        return None
+
+    def update_m_step_state(self, params, props) -> Any:
+        return None
+
+    def m_step(self, params, props, batch_stats, m_step_state):
+        return self.params_from_posterior(batch_stats["smoothed_probs"].reshape(-1, self.num_states)), m_step_state
+
+    def state_divergence(self, params: ParamsKDEHMMEmissions) -> Float:
+        return PhlagHMMEmissions.state_divergence(self, params)
+
+    def em_divergence(self, params: ParamsKDEHMMEmissions) -> Float:
+        return PhlagHMMEmissions.em_divergence(self, params)
 
 
 def slsqp_null_alt_equal(mu0, Sigma0, xbar, Sxx_bar, n, a, b, i, eps=1e-9, jitter=COV_FLOOR):
@@ -1088,7 +1334,11 @@ class PhlagHMM(HMM):
             num_states=self.num_states, concentration=self.transition_concentration,
             dirichlet_mean=transition_dirichlet_mean,
         )
-        if model_design == "gmm":
+        if model_design == "kde":
+            self.emission_component = PhlagKDEHMMEmissions(
+                self.num_states, self.emission_dim, kwargs["kde_data"], cov_floor=kwargs.get("cov_floor", COV_FLOOR),
+                bw_scale=kwargs.get("kde_bw_scale", 1.0), h=kwargs.get("kde_h"), loo=kwargs.get("kde_loo", False))
+        elif model_design == "gmm":
             num_mixtures = kwargs.get("num_mixtures", 2)
             self.emission_component = PhlagGMMHMMEmissions(
                 self.num_states,
@@ -1105,14 +1355,25 @@ class PhlagHMM(HMM):
                 lm_damping=kwargs.get("lm_damping", 1.0),
                 repulsion_optimizer=kwargs.get("repulsion_optimizer", "lm"),
                 penalty_lambda_anneal=kwargs.get("penalty_lambda_anneal", False),
-                n_iters=kwargs.get("n_iters", 10),
-                increment_steps=kwargs.get("increment_steps", 5),
+                schedule=kwargs.get("schedule", (5, 10, 15, 20, 25, 30, 35, 40, 45, 50)),
                 sigma_min=kwargs.get("sigma_min", SIGMA_MIN),
                 anchor_dims=kwargs.get("anchor_dims", ()),
                 anchor_value=kwargs.get("anchor_value", 0.0),
                 cov_floor=kwargs.get("cov_floor", COV_FLOOR),
                 no_floor=kwargs.get("no_floor", False),
                 ehd_grid=kwargs.get("ehd_grid"),
+                repulsion_eps=kwargs.get("repulsion_eps", 1e-7),
+                entropy_scale=kwargs.get("entropy_scale", False),
+                total_scale=kwargs.get("total_scale", False),
+                no_jitter=kwargs.get("no_jitter", False),
+                jitter=kwargs.get("jitter", 1e-6),
+                jitter_objective=kwargs.get("jitter_objective", False),
+                own_init=kwargs.get("own_init", False),
+                joint=kwargs.get("joint", False),
+                lm_best=kwargs.get("lm_best", False),
+                current_params=kwargs.get("current_params", False),
+                bd_ll=kwargs.get("bd_ll", False),
+                hd_ll=kwargs.get("hd_ll", False),
             )
         super().__init__(
             num_states=self.num_states,
@@ -1141,6 +1402,10 @@ class PhlagHMM(HMM):
         if isinstance(self.emission_component, PhlagGMMHMMEmissions):
             params["emissions"], props["emissions"] = self.emission_component.initialize(
                 key3, method=method, emission_probs=emission_probs, initial_gmm_params=initial_gmm_params
+            )
+        elif isinstance(self.emission_component, PhlagKDEHMMEmissions):
+            params["emissions"], props["emissions"] = self.emission_component.initialize(
+                key3, method=method, smoothed_probs=emission_probs
             )
         else:
             params["emissions"], props["emissions"] = self.emission_component.initialize(
@@ -1281,10 +1546,29 @@ class PhlagHMM(HMM):
                 batch_stats, lls = jax.vmap(partial(model.e_step, params))(batch_emissions, batch_inputs)
                 lp = model.log_prior(params) + lls.sum()
                 params, m_step_state = model.m_step(params, props, batch_stats, m_step_state)
-                return params, m_step_state, lp
+                return params, m_step_state, lp, lls.sum(), model.expected_complete_ll(params, batch_stats)
 
             cache[key] = em_step
         return cache[key]
+
+    def expected_complete_ll(self, params, batch_stats):
+        init_stats, trans_stats, em_stats = jax.tree_util.tree_map(lambda x: jnp.sum(x, axis=0), batch_stats)
+        xlogp = lambda c, p: jnp.sum(jnp.where(c > 0, c * jnp.log(jnp.where(c > 0, p, 1.0)), 0.0))
+        q = xlogp(init_stats, params.initial.probs) + xlogp(trans_stats, params.transitions.transition_matrix)
+        if isinstance(self.emission_component, PhlagKDEHMMEmissions):
+            lls = self._inference_args(params, self.emission_component.data, None)[2]
+            return q + jnp.sum(em_stats["smoothed_probs"] * lls)
+        if not isinstance(self.emission_component, PhlagHMMEmissions):
+            return jnp.nan
+        em = self.emission_component
+        d = self.emission_dim
+        n, sx, sxx = em_stats["sum_weights"], em_stats["sum_x"], em_stats["sum_xxT"]
+        mu = params.emissions.means
+        Sigma = params.emissions.covariances + (em.jitter if em.jitter_objective else 0.0) * jnp.eye(d)
+        scatter = sxx - jnp.einsum("ki,kj->kij", sx, mu) - jnp.einsum("ki,kj->kij", mu, sx) + n[:, None, None] * jnp.einsum("ki,kj->kij", mu, mu)
+        logdet = jnp.linalg.slogdet(Sigma)[1]
+        tr = jnp.trace(jnp.linalg.solve(Sigma, scatter), axis1=-2, axis2=-1)
+        return q + jnp.sum(-0.5 * (n * (d * jnp.log(2 * jnp.pi) + logdet) + tr))
 
     def fit_em(
         self,
@@ -1296,6 +1580,8 @@ class PhlagHMM(HMM):
         verbose=True,
         outer_iter=None,
         step_callback=None,
+        ll_tol=None,
+        prev_ll=None,
     ):
         from dynamax.utils.utils import ensure_array_has_batch_dim
 
@@ -1305,7 +1591,7 @@ class PhlagHMM(HMM):
         em_step = self._em_step_fn(props)
         hypers = self._hypers()
 
-        log_probs = []
+        log_probs, trace = [], []
         if outer_iter is not None:
             # Clip counters always start fresh for this fit_em call (matches
             # the non-annealed branch below) -- only the annealing clock t is
@@ -1316,6 +1602,7 @@ class PhlagHMM(HMM):
                     jnp.array(float(outer_iter)),
                     jnp.array(0, dtype=jnp.int32),
                     jnp.array(0, dtype=jnp.int32),
+                    jnp.array(0.0),
                 ),
             )
         else:
@@ -1328,13 +1615,20 @@ class PhlagHMM(HMM):
 
         last_finite_params, last_finite_lp = params, jnp.nan
         for step in range(num_iters):
-            params, m_step_state, marginal_loglik = em_step(hypers, params, m_step_state, batch_emissions, batch_inputs)
+            params, m_step_state, marginal_loglik, data_ll, m_ll = em_step(hypers, params, m_step_state, batch_emissions, batch_inputs)
             log_probs.append(marginal_loglik)
+            emissions_state = m_step_state[2]
+            trace.append((float(data_ll), float(emissions_state[3]) if isinstance(emissions_state, tuple) else 0.0, float(m_ll)))
             if step_callback is not None:
                 step_callback(params)
             finite = params_all_finite(params)
             last_finite_params = jax.tree_util.tree_map(lambda new, old: jnp.where(finite, new, old), params, last_finite_params)
             last_finite_lp = jnp.where(jnp.isfinite(marginal_loglik), marginal_loglik, last_finite_lp)
+
+            if ll_tol is not None:
+                if prev_ll is not None and abs(trace[-1][2] - prev_ll) < ll_tol:
+                    break
+                prev_ll = trace[-1][2]
 
             if verbose:
                 tm = params.transitions.transition_matrix
@@ -1346,9 +1640,9 @@ class PhlagHMM(HMM):
         # untouched (always None), so there's nothing to report for gmm.
         _, _, emissions_m_step_state = m_step_state
         if isinstance(self.emission_component, PhlagHMMEmissions):
-            _, clip_count, clip_attempts = emissions_m_step_state
+            _, clip_count, clip_attempts, _ = emissions_m_step_state
             clip_count, clip_attempts = int(clip_count), int(clip_attempts)
         else:
             clip_count, clip_attempts = 0, 0
 
-        return params, jnp.array(log_probs), clip_count, clip_attempts, last_finite_params, last_finite_lp
+        return params, jnp.array(log_probs), clip_count, clip_attempts, last_finite_params, last_finite_lp, np.array(trace).reshape(-1, 3)

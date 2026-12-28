@@ -187,12 +187,12 @@ def build_parser(input_file=True):
         help="Forwarded to phlag's --ap (default: whatever phlag's own default is).",
     )
     parser.add_argument(
-        "-L",
-        "--n-iters",
-        dest="n_iters",
+        "-l",
+        "--inner-iters",
+        dest="inner_iters",
         type=int_or_abbrev,
         default=None,
-        help="Forwarded to phlag's -L/--n-iters (default: whatever phlag's own default is).",
+        help="Forwarded to phlag's -l/--inner-iters (default: whatever phlag's own default is).",
     )
     parser.add_argument(
         "--lam",
@@ -220,6 +220,13 @@ def build_parser(input_file=True):
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Forwarded to phlag's --eig-floor/--no-eig-floor (repulsion only; default: on).",
+    )
+    parser.add_argument(
+        "--mle-eps",
+        dest="mle_eps",
+        type=float,
+        default=None,
+        help="Forwarded to phlag's --mle-eps (repulsion only; default: 1e-7).",
     )
     parser.add_argument(
         "--no-floor",
@@ -428,14 +435,16 @@ def main(argv=None):
         phlag_extra_args += ["--np", args.null_emission_parameterization]
     if args.alt_emission_parameterization is not None:
         phlag_extra_args += ["--ap", args.alt_emission_parameterization]
-    if args.n_iters is not None:
-        phlag_extra_args += ["-L", str(args.n_iters)]
+    if args.inner_iters is not None:
+        phlag_extra_args += ["-l", str(args.inner_iters)]
     if args.emission_lambda is not None:
         phlag_extra_args += ["--lam", str(args.emission_lambda)]
     if args.double_variance_init:
         phlag_extra_args += ["--double-variance-init"]
     phlag_extra_args += ["--floor-fix" if args.floor_fix else "--no-floor-fix"]
     phlag_extra_args += ["--eig-floor" if args.eig_floor else "--no-eig-floor"]
+    if args.mle_eps is not None:
+        phlag_extra_args += ["--mle-eps", str(args.mle_eps)]
     if args.no_floor:
         phlag_extra_args += ["--no-floor"]
     if args.null_majority is not None:

@@ -59,7 +59,7 @@ The `phlag` utility fits a Gaussian HMM to the CASTER topology scores to flag an
 ### Usage
 
 ```shell
-phlag caster/data/ape_0_200k_w1k_s100_n.tsv -L 10 -s 100
+phlag caster/data/ape_0_200k_w1k_s100_n.tsv -l 275 -s 100
 ```
 
 ### Arguments
@@ -67,7 +67,7 @@ phlag caster/data/ape_0_200k_w1k_s100_n.tsv -L 10 -s 100
 * **`caster_scores`**: Path to TSV containing the CASTER scores.
 * **`-o`** (optional): Path to save the output report (defaults to a directory derived from the input's window/step parameters; model design is inferred from the input/output filename, defaulting to `gaussian`).
 * **`--plot`** (default: `em states`): Plots to generate (`em`, `states`).
-* **`-L, --n-iters`** (default: `10`): Number of outer EM iterations.
+* **`-l, --inner-iters`** (default: `275`): Total number of inner EM steps (run as outer iterations of 5, 10, 15, ... steps).
 * **`-s, --step-size`**: Genomic step size (in rows/positions) to compute a text-based ASCII histogram and save a visual bar chart plot. Required if `--plot` is supplied.
 
 ### HMM Parameters

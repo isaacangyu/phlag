@@ -405,6 +405,9 @@ def write_gt_stats_file(path, stats):
         if skew_key in stats:
             skew_vals = [float(x) for x in stats[skew_key]]
             lines.append(f"{name} skewness: {skew_vals}")
+        kurt_key = f"{label}Kurtosis"
+        if kurt_key in stats:
+            lines.append(f"{name} kurtosis: {[float(x) for x in stats[kurt_key]]}")
         if f"{label}MardiaSkewness" in stats:
             lines.append(f"{name} Mardia skewness: {float(stats[f'{label}MardiaSkewness'])}")
         within_mean_key, within_var_key = f"{label}WithinMean", f"{label}WithinVariance"
@@ -433,7 +436,7 @@ def read_gt_stats_file(path):
     p = _pathlib.Path(path)
     if not p.exists():
         return {}
-    means, covs, skews, mardias = {}, {}, {}, {}
+    means, covs, skews, mardias, kurts = {}, {}, {}, {}, {}
     within_means, within_vars = {}, {}
     hellinger2 = None
     transition_matrix = None
@@ -472,6 +475,13 @@ def read_gt_stats_file(path):
             except (ValueError, SyntaxError):
                 pass
             continue
+        m = re.match(r'^(Null|Alt|Outlier|Overall) kurtosis:\s*(\[.+\])\s*$', line)
+        if m:
+            try:
+                kurts[_GT_STATS_KEYS.get(m.group(1), m.group(1))] = ast.literal_eval(m.group(2))
+            except (ValueError, SyntaxError):
+                pass
+            continue
         m = re.match(r'^(Null|Alt|Outlier|Overall) within mean:\s*(\[.+\])\s*$', line)
         if m:
             try:
@@ -503,6 +513,8 @@ def read_gt_stats_file(path):
     for label in ("Null", "Alt", "Overall"):
         if label in skews:
             result[f"{label}Skewness"] = skews[label]
+        if label in kurts:
+            result[f"{label}Kurtosis"] = kurts[label]
         if label in mardias:
             result[f"{label}MardiaSkewness"] = mardias[label]
         if label in within_means:
@@ -565,6 +577,9 @@ def collect_gt_stats(root_dir, variant_markers=("site", "ilr", "normalize")):
             if f"{region}Skewness" in stats:
                 for topo, s in zip(("ABBA", "BABA", "AABB"), stats[f"{region}Skewness"]):
                     row[f"{region.lower()}_skew_{topo}"] = s
+            if f"{region}Kurtosis" in stats:
+                for topo, k in zip(("ABBA", "BABA", "AABB"), stats[f"{region}Kurtosis"]):
+                    row[f"{region.lower()}_kurt_{topo}"] = k
             if f"{region}MardiaSkewness" in stats:
                 row[f"{region.lower()}_mardia_skew"] = stats[f"{region}MardiaSkewness"]
             if f"{region}WithinMean" in stats:
@@ -612,7 +627,7 @@ def get_short_sim_name(sim_name):
 
 _NODE_NAME_PATH_MODIFIERS = {
     "site", "snr-max", "snr-avg", "signal-max", "signal-avg", "ilr", "normalize", "norm-eps", "exp-minus", "all-null", "shuffle-null", "gaussian", "gmm",
-    "var2x", "repulsion", "annealing", "floor-fix", "eig-floor", "ehd", "no-floor", "null-majority", "no-null-majority",
+    "var2x", "repulsion", "annealing", "floor-fix", "eig-floor", "ehd", "eps-fix", "no-eps", "entropy-scale", "total-scale", "no-jitter", "jitter-objective", "lm-best", "own-init", "current-params", "bd-ll", "hd-ll", "joint", "no-floor", "null-majority", "no-null-majority", "kde", "kde-loo",
 }
 _NODE_NAME_WINDOW_RE = re.compile(r'^[wc]\d+[kKmM]?_s\d+[kKmM]?(_z)?$')
 _NODE_NAME_RHO_BETA_RE = re.compile(r'^rho[-\d.eE+]+_beta(prime)?[-\d.eE+]+$')
@@ -626,6 +641,9 @@ def _is_node_name_path_modifier(segment):
         or _NODE_NAME_RHO_BETA_RE.match(segment)
         or _NODE_NAME_LAM_RE.match(segment)
         or segment.startswith("topologies=")
+        or segment.startswith("jitter=")
+        or segment.startswith("mle-eps=")
+        or segment.startswith(("kde=", "kde-loo=", "kde-h=", "kde-iter=", "kde-inner=", "kde-tol=", "inner-iters=", "n-iters="))
     )
 
 
@@ -784,13 +802,25 @@ PHLAG_SEGMENT_DEFAULTS = {
     "floor_fix": False,
     "eig_floor": False,
     "ehd": False,
+    "mle_eps": None,
+    "entropy_scale": False,
+    "total_scale": False,
+    "no_jitter": False,
+    "jitter": 1e-6,
+    "jitter_objective": False,
+    "lm_best": False,
+    "own_init": False,
+    "current_params": False,
+    "bd_ll": False,
+    "hd_ll": False,
+    "joint": False,
     "no_floor": False,
     "alt_emission_parameterization": "free",
     "annealing": False,
     "emission_lambda": 1.0,
     "null_emission_parameterization": "free",
     "null_majority": None,
-    "n_iters": 10,
+    "inner_iters": 275,
     "repulsion_optimizer": "lm",
     "lm_damping": 1.0,
     "silhouette_threshold": 0.5,
@@ -800,7 +830,19 @@ PHLAG_SEGMENT_DEFAULTS = {
     "dirichlet_mean": False,
     "prior_init_probs": False,
     "topologies": None,
+    "kde": None,
+    "kde_loo": None,
+    "kde_h": None,
+    "kde_iter": None,
+    "kde_inner": 0,
+    "kde_tol": 1e-3,
 }
+
+
+def uses_lm(null_np, alt_np, optimizer):
+    return "null-alt-equal-num" in (null_np, alt_np) or ("repulsion" in (null_np, alt_np) and optimizer == "lm")
+
+
 TOPOLOGY_NAMES = ("ABBA", "BABA", "AABB")
 SIGNAL_MODES = ("snr-max", "snr-avg", "signal-max", "signal-avg")
 ALL_NULL_SEGMENT = "all-null"
@@ -883,7 +925,146 @@ class TopologiesAction(argparse.Action):
             parser.error(f"{option_string}: {e}")
         setattr(namespace, self.dest, value)
         namespace.signal = signal_of_topologies(value)
-PHLAG_SEGMENT_BARE_VALUES = {"correct_transition": "auto"}
+PHLAG_SEGMENT_BARE_VALUES = {"correct_transition": "auto", "kde": "post", "kde_loo": "post"}
+
+
+KDE_MODES = ("post", "hmm", "first", "likelihood")
+
+
+def kde_mode(args):
+    return args.kde or args.kde_loo
+
+
+class KdeAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.kde = namespace.kde_loo = None
+        setattr(namespace, self.dest, values)
+
+
+def kde_option(value):
+    if value in KDE_MODES:
+        return value
+    try:
+        scale = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid --kde '{value}' ({', '.join(KDE_MODES)} or a positive bandwidth scale)")
+    if not scale > 0:
+        raise argparse.ArgumentTypeError(f"--kde bandwidth scale must be > 0, got {value}")
+    return f"{scale:g}"
+
+
+def kde_h_option(value):
+    try:
+        h = float(value)
+    except ValueError:
+        h = 0.0
+    if not 0 < h < float("inf"):
+        raise argparse.ArgumentTypeError(f"KDE bandwidth must be a number > 0, got '{value}'")
+    return h
+
+
+def kde_tol_option(value):
+    try:
+        tol = float(value)
+    except ValueError:
+        tol = 0.0
+    if not 0 < tol < float("inf"):
+        raise argparse.ArgumentTypeError(f"--kde-tol must be a number > 0, got '{value}'")
+    return tol
+
+
+def rewrite_kde_h(argv):
+    argv = [str(t) for t in argv]
+    if not any(t.split("=")[0] in ("--kde", "--kde-loo") for t in argv):
+        return argv
+    out = []
+    for tok, following in zip(argv, [*argv[1:], ""]):
+        m = re.fullmatch(r"-h=?(.*)", tok)
+        try:
+            float(m and (m.group(1) or following) or "")
+        except ValueError:
+            out.append(tok)
+            continue
+        out += ["--kde-h"] + ([m.group(1)] if m.group(1) else [])
+    return out
+
+
+DEFAULT_RHO, DEFAULT_BETA = 0.9, 4.0
+
+
+def fill_prior(args, multi=False):
+    has_beta = args.beta is not None or args.beta_prime is not None
+    if args.rho is None and has_beta:
+        args.rho = [DEFAULT_RHO] if multi else DEFAULT_RHO
+    elif args.rho is not None and not has_beta:
+        args.beta = [DEFAULT_BETA] if multi else DEFAULT_BETA
+
+
+OUTER_STEP = 5
+
+
+def legacy_inner_iters(n_iters):
+    return OUTER_STEP * n_iters * (n_iters + 1) // 2
+
+
+def em_schedule(inner_iters):
+    schedule = []
+    while inner_iters > 0:
+        schedule.append(min(OUTER_STEP * (len(schedule) + 1), inner_iters))
+        inner_iters -= schedule[-1]
+    return schedule
+
+
+def kde_switch_step(args):
+    if kde_mode(args) == "first":
+        return min(OUTER_STEP, args.inner_iters)
+    if args.kde_iter is None:
+        return None
+    return legacy_inner_iters(args.kde_iter) + max((args.kde_inner or 0) - 1, 0)
+
+
+def inner_iters_option(value):
+    from .caster import int_or_abbrev
+    try:
+        n = int_or_abbrev(value)
+    except (ValueError, argparse.ArgumentTypeError):
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"-l must be an integer >= 1, got '{value}'")
+    return n
+
+
+class RemovedItersAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        hint = f" (-L {values} = -l {legacy_inner_iters(int(values))})" if str(values).isdigit() else ""
+        parser.error(f"{option_string} was replaced by -l, the total number of inner EM steps{hint}")
+
+
+def normalize_kde_args(args, parser):
+    mode = kde_mode(args)
+    flag = "--kde-loo" if args.kde_loo else "--kde"
+    if mode != "likelihood" or args.kde_tol is None:
+        args.kde_tol = PHLAG_SEGMENT_DEFAULTS["kde_tol"]
+    if not mode:
+        args.kde_h = args.kde_iter = None
+        args.kde_inner = 0
+        return
+    if args.kde_h is not None and mode not in KDE_MODES:
+        parser.error(f"-h sets the KDE bandwidth itself; drop the Silverman scale from {flag} {mode}")
+    if args.kde_iter is not None:
+        if mode != "post":
+            parser.error(f"-Lk needs bare {flag}, not {flag} {mode}")
+        if args.kde_iter < 0:
+            parser.error(f"-Lk must be >= 0, got {args.kde_iter}")
+    if args.kde_inner:
+        if args.kde_iter is None:
+            parser.error("-lk needs -Lk")
+        most = 5 * (args.kde_iter + 1)
+        if not 0 < args.kde_inner <= most:
+            parser.error(f"-lk must be between 0 and {most} (inner steps of outer iteration {args.kde_iter + 1}), got {args.kde_inner}")
+    if args.kde_iter is not None and kde_switch_step(args) > args.inner_iters:
+        parser.error(f"the KDE switch (-Lk/-lk) is after EM step {kde_switch_step(args)}, but -l runs only {args.inner_iters}")
+
 ANCHORED_NP = ("null-alt-zero", "null-alt-equal", "null-alt-equal-num", "null-alt-num", "bl-anchor")
 
 
@@ -956,8 +1137,12 @@ def parse_phlag_param_segment(seg):
         return {"emission_lambda": float(m.group(1))}
     if seg in _NAMED_SEGMENTS:
         return dict([_NAMED_SEGMENTS[seg]])
+    if seg in ("eps-fix", "no-eps"):
+        return {}
     name, sep, raw = seg.partition("=")
     dest = name.replace("-", "_")
+    if dest == "n_iters" and raw.isdigit():
+        return {"inner_iters": legacy_inner_iters(int(raw))}
     if dest not in PHLAG_SEGMENT_DEFAULTS:
         return None
     default = PHLAG_SEGMENT_DEFAULTS[dest]
@@ -965,6 +1150,10 @@ def parse_phlag_param_segment(seg):
         if isinstance(default, bool):
             return {dest: True}
         return {dest: PHLAG_SEGMENT_BARE_VALUES[dest]} if dest in PHLAG_SEGMENT_BARE_VALUES else None
+    if dest in ("mle_eps", "kde_h"):
+        return {dest: float(raw)}
+    if dest == "kde_iter":
+        return {dest: int(raw)}
     return {dest: raw if default is None else type(default)(raw)}
 
 
